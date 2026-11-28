@@ -12,6 +12,7 @@ import type {
   ProtocolFamily,
   UpsertClientKeyPayload,
   UpstreamView,
+  UpgradeStatus,
   UserItem,
   UserRole,
 } from "../types/gateway";
@@ -92,6 +93,15 @@ export const gatewayApi = {
       default_user_restrict_upstreams: boolean;
       default_user_allowed_upstreams: string[];
     }>("/settings"),
+
+  getUpgradeStatus: (signal?: AbortSignal) => request<UpgradeStatus>("/upgrade", { signal }),
+
+  checkUpgrade: (signal?: AbortSignal) => request<UpgradeStatus>("/upgrade/check", { signal }),
+
+  startUpgrade: (version: string) => request<UpgradeStatus>("/upgrade", {
+    method: "POST",
+    body: JSON.stringify({ version }),
+  }),
 
   updateSettings: (payload: {
     allow_registration?: boolean;

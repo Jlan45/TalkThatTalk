@@ -55,6 +55,19 @@ export interface ModelRoutePreview {
   max_attempts: number;
   candidates: RouteCandidate[];
 }
+
+export interface UpgradeStatus {
+  current_version: string;
+  managed: boolean;
+  latest_version: string | null;
+  update_available: boolean;
+  check_failed: boolean;
+  job: {
+    version: string;
+    stage: "downloading" | "restarting" | "succeeded" | "failed";
+    error: string | null;
+  } | null;
+}
 export type OAuthPreset = "codex" | "claude_code" | "antigravity" | "custom";
 export type PromptCacheMode =
   | "auto"

@@ -25,6 +25,7 @@ use ttt_proxy::{ProxyEngine, UsageAccumulator};
 
 enum CliCommand {
     Version,
+    SupportsWebUpgrade,
     Serve {
         config_path: Option<PathBuf>,
         listen_override: Option<String>,
@@ -102,6 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             println!("talkthattalk {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        CliCommand::SupportsWebUpgrade => Ok(()),
         CliCommand::Serve {
             config_path,
             listen_override,
@@ -205,6 +207,8 @@ async fn run_server(
 
     let listen_addr: SocketAddr = config.server.listen_addr.parse()?;
     let listener = TcpListener::bind(listen_addr).await?;
+    #[cfg(target_os = "linux")]
+    notify_systemd_ready()?;
     let tcp_nodelay = config.server.tcp_nodelay;
     let shutdown_timeout = Duration::from_secs(config.server.graceful_shutdown_secs);
 
@@ -418,10 +422,31 @@ async fn run_tap_worker(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn notify_systemd_ready() -> std::io::Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::{ffi::OsStrExt, net::{SocketAddr, UnixDatagram}};
+
+    if let Some(socket) = std::env::var_os("NOTIFY_SOCKET") {
+        let address = if let Some(name) = socket.as_bytes().strip_prefix(b"@") {
+            SocketAddr::from_abstract_name(name)?
+        } else {
+            SocketAddr::from_pathname(socket)?
+        };
+        UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address)?;
+    }
+    Ok(())
+}
+
 fn parse_cli() -> Result<CliCommand, Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.as_slice(), [arg] if arg == "--version" || arg == "-V") {
         return Ok(CliCommand::Version);
+    }
+    if cfg!(target_os = "linux") && matches!(args.as_slice(), [auth, capability]
+        if auth == "auth" && capability == "supports-web-upgrade")
+    {
+        return Ok(CliCommand::SupportsWebUpgrade);
     }
     let env_cfg = std::env::var("TTT_CONFIG").ok().map(PathBuf::from);
 

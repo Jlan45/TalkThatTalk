@@ -4,6 +4,7 @@ pub mod metrics;
 mod model_catalog;
 mod proxy_subscription;
 pub mod quota;
+mod upgrade;
 
 pub use api::{ControlPlane, OAuthStatusView, UpstreamView};
 pub use db::GatewayDb;

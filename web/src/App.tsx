@@ -240,7 +240,7 @@ export function App() {
 
         <main className="main">
           <Routes>
-            <Route path="/" element={<DashboardPage />} />
+            <Route path="/" element={<DashboardPage isAdmin={isAdmin} />} />
             <Route
               path="/upstreams"
               element={<UpstreamsPage currentUser={currentUser} />}

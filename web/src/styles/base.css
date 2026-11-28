@@ -709,6 +709,16 @@ pre,
   z-index: 100;
 }
 
+.upgrade-versions {
+  display: flex;
+  gap: 32px;
+}
+
+.upgrade-versions dd {
+  margin-top: 3px;
+  font-weight: 600;
+}
+
 .modal {
   background: var(--surface);
   border: 1px solid var(--border);

@@ -31,6 +31,7 @@ use crate::metrics::MetricsStore;
 use crate::model_catalog::{INGRESS_PROTOCOLS, ModelCatalog};
 use crate::proxy_subscription::fetch_subscription;
 use crate::quota::{QuotaMonitor, fetch_antigravity_models, resolve_probe_kind};
+use crate::upgrade::{self, QueueError, Updater};
 
 struct PendingPkceSession {
     upstream_key: Option<String>,
@@ -303,6 +304,7 @@ pub struct ControlPlane {
     metrics: Arc<MetricsStore>,
     quota_monitor: Arc<QuotaMonitor>,
     model_catalog: ModelCatalog,
+    updater: Updater,
     pkce_sessions: Mutex<HashMap<String, PendingPkceSession>>,
     proxy_updates: Mutex<()>,
     upstream_updates: Mutex<()>,
@@ -354,6 +356,7 @@ impl ControlPlane {
             metrics,
             quota_monitor,
             model_catalog: ModelCatalog::new(),
+            updater: Updater::new(),
             pkce_sessions: Mutex::new(HashMap::new()),
             proxy_updates: Mutex::new(()),
             upstream_updates: Mutex::new(()),
@@ -416,6 +419,19 @@ impl ControlPlane {
         let resp = match (method, path.as_str()) {
             (Method::POST, "/api/v1/auth/logout") => self.auth_logout(req.headers()).await,
             (Method::PUT, "/api/v1/auth/password") => self.auth_change_password(&caller, req).await,
+            (Method::GET, "/api/v1/upgrade" | "/api/v1/upgrade/check")
+            | (Method::POST, "/api/v1/upgrade") => {
+                if !auth_initialized || !caller.is_admin() {
+                    return Ok(json_error(StatusCode::FORBIDDEN, "只有管理员可以升级网关"));
+                }
+                if req.method() == Method::POST {
+                    self.start_upgrade(req).await
+                } else if path == "/api/v1/upgrade/check" {
+                    json_ok(&self.updater.check().await)
+                } else {
+                    json_ok(&self.updater.status())
+                }
+            }
             (Method::GET, "/api/v1/models" | "/api/v1/models/route-preview") => {
                 if !auth_initialized {
                     return Ok(json_error(StatusCode::UNAUTHORIZED, "请先登录控制台"));
@@ -1397,6 +1413,27 @@ impl ControlPlane {
                 }))
             }
             Err(err) => json_error(StatusCode::BAD_GATEWAY, &err.to_string()),
+        }
+    }
+
+    async fn start_upgrade(&self, req: Request<Incoming>) -> Response<ProxyBody> {
+        #[derive(Deserialize)]
+        struct UpgradeRequest { version: String }
+        let req: UpgradeRequest = match read_json_body(req).await {
+            Ok(payload) => payload,
+            Err(response) => return response,
+        };
+        if !upgrade::is_newer(&req.version) {
+            return json_error(StatusCode::BAD_REQUEST, "请选择高于当前版本的正式发布版");
+        }
+        if !self.updater.status().managed {
+            return json_error(StatusCode::SERVICE_UNAVAILABLE, "此部署未启用网页升级");
+        }
+        match upgrade::request_upgrade(&req.version).await {
+            Ok(()) => json_status(StatusCode::ACCEPTED, &self.updater.status()),
+            Err(QueueError::Busy) => json_error(StatusCode::CONFLICT, "已有升级任务正在执行"),
+            Err(QueueError::Rejected) => json_error(StatusCode::CONFLICT, "当前运行版本已变化，请重新检查"),
+            Err(QueueError::Unavailable) => json_error(StatusCode::SERVICE_UNAVAILABLE, "升级服务暂不可用，请刷新状态后重试"),
         }
     }
 

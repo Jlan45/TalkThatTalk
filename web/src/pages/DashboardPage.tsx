@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { gatewayApi } from "../api/client";
 import { IconRefresh } from "../components/Icons";
 import { RequestStatus } from "../components/RequestStatus";
+import { UpgradeDialog } from "../components/UpgradeDialog";
 import { formatCacheHitRate } from "../format";
 import type { GatewayStatsSnapshot } from "../types/gateway";
 
@@ -19,9 +20,10 @@ function formatUptime(secs: number): string {
   return `${s}s`;
 }
 
-export function DashboardPage() {
+export function DashboardPage({ isAdmin }: { isAdmin: boolean }) {
   const [stats, setStats] = useState<GatewayStatsSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [showUpgrade, setShowUpgrade] = useState(false);
 
   const load = async () => {
     try {
@@ -56,6 +58,7 @@ export function DashboardPage() {
       <div className="page-header">
         <h1 className="page-title">数据看板</h1>
         <div className="actions-row">
+          {isAdmin && <button className="btn btn-ghost" onClick={() => setShowUpgrade(true)}>版本升级</button>}
           <Link to="/playground" className="btn btn-ghost">
             打开 Playground
           </Link>
@@ -65,6 +68,7 @@ export function DashboardPage() {
           </button>
         </div>
       </div>
+      {isAdmin && showUpgrade && <UpgradeDialog onClose={() => setShowUpgrade(false)} />}
 
       {error && <div className="error-banner">{error}</div>}
 

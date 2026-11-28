@@ -13,8 +13,20 @@ fi
 
 binary=/usr/local/bin/talkthattalk
 unit=/etc/systemd/system/talkthattalk.service
+socket=/etc/systemd/system/talkthattalk-upgrade.socket
+worker=/etc/systemd/system/talkthattalk-upgrade@.service
+helper=/usr/local/libexec/talkthattalk/upgrade
+marker='# Managed by the TalkThatTalk installer.'
+exec 9>/run/talkthattalk-upgrade.lock
+flock -n 9 || fail 'Another TalkThatTalk install or upgrade is already running.'
 if [[ -e $unit || -L $unit ]]; then
-    grep -Fxq '# Managed by the TalkThatTalk installer.' "$unit" || fail "The service at $unit is unmanaged."
+    grep -Fxq "$marker" "$unit" || fail "The service at $unit is unmanaged."
+    if grep -Fxq "$marker" "$socket" 2>/dev/null; then
+        systemctl disable --now talkthattalk-upgrade.socket
+    fi
+    for file in "$socket" "$worker" "$helper"; do
+        if grep -Fxq "$marker" "$file" 2>/dev/null; then rm -f -- "$file"; fi
+    done
     systemctl disable --now talkthattalk.service
     rm -f -- "$binary" "$unit"
     systemctl daemon-reload
@@ -23,7 +35,7 @@ elif [[ -e $binary || -L $binary ]]; then
 fi
 
 if [[ ${1:-} == --purge ]]; then
-    rm -rf -- /etc/talkthattalk /var/lib/talkthattalk
+    rm -rf -- /etc/talkthattalk /var/lib/talkthattalk /var/lib/talkthattalk-upgrade
     printf 'TalkThatTalk and its configuration and data were removed.\n'
 else
     printf 'TalkThatTalk was removed. Configuration and data are retained under /etc/talkthattalk and /var/lib/talkthattalk.\n'

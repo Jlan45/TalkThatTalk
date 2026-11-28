@@ -130,6 +130,10 @@ export function KeysPage() {
 6. 会话亲和与 Prompt 缓存优化（可选，不强制）：
    - 网关会自动识别主流 Agent 自带的会话标识（如 Codex 的 session_id、Claude Code 的 metadata.user_id、OpenCode 的 x-opencode-session、以及 x-session-id、prompt_cache_key 等），未携带时也会自动按上下文前缀指纹做亲和路由，普通工具无需额外配置。
    - 若自研客户端或脚本支持按每次对话动态传递请求头，可优先传入稳定的会话 ID：x-ttt-session-id: <per-conversation-uuid>（或 x-session-id），同一会话多轮复用同一上游与 Key，网关转发前会自动剥离 x-ttt-session-id 并按目标渠道转换为对应的会话头（切勿使用每次请求变化的 request-id，也不要在全局静态配置里写死固定值）。
+7. 指定优先上游渠道（可选）
+   - 用户明确选择渠道且工具支持自定义请求头时，可为模型请求添加 X-TTT-Preferred-Upstream: <渠道 ID>。推荐使用控制台中的渠道 ID，也兼容唯一的渠道名称。
+   - 可在控制台「渠道」页查看渠道 ID。已有控制台会话令牌时，可请求 GET ${gatewayOrigin}/api/v1/models，携带 X-Admin-Token: <控制台会话令牌>。找到 models[].id 对应的模型，从其 channels[].id 读取渠道 ID。客户端 API Key 用于请求 /v1/models 和模型推理。
+   - 如果令牌无权使用该渠道，或该渠道不支持当前模型或入口协议、处于降级状态，网关会沿用默认路由。用响应头 X-TTT-Upstream-Id 确认实际渠道 ID，X-TTT-Upstream 显示渠道名称。
 
 请根据当前工具的配置文件格式（如 Claude Code ~/.claude/settings.json、Codex ~/.codex/config.toml、OpenCode / Cursor / Cline 等）自动完成配置，并优先使用与当前工具匹配的原生协议端点；配置完成后发一条简短测试请求验证连通性。`;
 

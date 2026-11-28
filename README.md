@@ -95,6 +95,8 @@ curl -fsSL https://github.com/Jlan45/TalkThatTalk/releases/latest/download/unins
 
 安装后访问 `http://127.0.0.1:18080` 初始化管理员。监听地址可在 `/etc/talkthattalk/config.toml` 中修改，修改后运行 `sudo systemctl restart talkthattalk`。SQLite 数据保存在 `/var/lib/talkthattalk`。若要一并删除配置和数据，在卸载命令末尾传入 `-s -- --purge`。
 
+使用支持网页升级的安装器部署后，管理员可在「概览 → 版本升级」检查并安装最新正式版。升级器校验发布包的 SHA-256 和程序版本，替换二进制后等待网关重启就绪。若新版未能启动，升级器会尝试恢复旧版程序。配置和 SQLite 数据继续使用当前路径。通过旧版安装器部署的实例需要先用新版安装器升级一次，才能启用网页升级。
+
 GitHub Actions 会在提交到 `main` 或向它发起 PR 时构建前端并运行 Rust 测试。推送 `vX.Y.Z` 标签会为两种架构编译 Release、生成 SHA-256 校验文件，并发布到 [GitHub Releases](https://github.com/Jlan45/TalkThatTalk/releases)。
 
 ### 1. 构建并启动（含内嵌前端）

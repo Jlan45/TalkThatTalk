@@ -93,6 +93,123 @@ fn full_body(data: impl Into<Bytes>) -> BoxedBody {
 }
 
 #[tokio::test]
+async fn routes_decision_requests_to_the_matching_native_endpoint() {
+    use serde_json::{Value, json};
+    use ttt_proxy::{TokenUsage, UsageAccumulator};
+
+    let system_one = json!({
+        "model": "decision-alias",
+        "state": "The package arrived three days late.",
+        "questions": {"late": {"type": "noul", "instructions": "Was it late?"}}
+    });
+    let decisions = json!({
+        "model": "decision-alias",
+        "input": [{"role": "user", "content": [{"type": "input_json", "data": {"days_late": 3}}]}],
+        "questions": [{"type": "predicate", "name": "late", "instructions": "Was it late?"}],
+        "prompt_cache_options": {"mode": "implicit"},
+        "prompt_cache_key": "delivery"
+    });
+    let system_one_response = r#"{"model":"jev-1.14","answers":{"late":{"type":"noul","value":true}},"usage":{"input_tokens":50,"output_tokens":2}}"#;
+    let decisions_response = r#"{"model":"jev-1.14","answers":[{"type":"predicate","name":"late","probability":0.94}],"usage":{"input_tokens":2050,"input_tokens_details":{"cached_tokens":1024,"cache_write_tokens":512},"output_tokens":0,"total_tokens":2050}}"#;
+    let expected_system_one = system_one.clone();
+    let expected_decisions = decisions.clone();
+    let (upstream, _upstream_task) = spawn_mock_upstream(move |req| {
+        let (mut expected, response) = match req.uri().path_and_query().unwrap().as_str() {
+            "/inference/go/systemone/v1/systemone?trace=yes" => {
+                (expected_system_one.clone(), system_one_response)
+            }
+            "/inference/go/openai/v1/decisions?trace=yes" => {
+                (expected_decisions.clone(), decisions_response)
+            }
+            path => panic!("unexpected upstream path: {path}"),
+        };
+        async move {
+            assert_eq!(req.method(), http::Method::POST);
+            assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer upstream-key");
+            expected["model"] = json!("jev-1.14");
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+            Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(full_body(response))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let cfg: GatewayConfig = serde_json::from_value(json!({
+        "server": {"client_keys": [{"key": "gateway-key", "name": "decisions", "restrict_models": true, "allowed_models": ["decision-alias"]}]},
+        "upstreams": [
+            {
+                "name": "chat-only", "base_url": format!("http://{upstream}/v1"),
+                "models": ["decision-alias"], "auth": {"type": "api_key", "keys": ["chat-key"]}
+            },
+            {
+                "name": "decision-models", "protocol": "systemone",
+                "protocol_endpoints": {
+                    "systemone": format!("http://{upstream}/inference/go/systemone/v1/systemone"),
+                    "openai_decisions": format!("http://{upstream}/inference/go/openai/v1/decisions")
+                },
+                "models": ["decision-alias"], "model_mapping": {"decision-alias": "jev-1.14"},
+                "auth": {"type": "api_key", "keys": ["upstream-key"]}
+            }
+        ]
+    }))
+    .unwrap();
+    let (gateway, _tap, _gateway_task) = spawn_gateway(cfg, None).await;
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+    let send = |path: &str, body: Value| {
+        client.request(
+            Request::post(format!("http://{gateway}{path}?trace=yes"))
+                .header(header::AUTHORIZATION, "Bearer gateway-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-ttt-preferred-upstream", "chat-only")
+                .body(Full::new(Bytes::from(body.to_string())))
+                .unwrap(),
+        )
+    };
+    for (path, body, expected, usage) in [
+        (
+            "/v1/systemone",
+            system_one,
+            system_one_response,
+            TokenUsage {
+                input_tokens: 50,
+                output_tokens: 2,
+                total_tokens: 52,
+                ..Default::default()
+            },
+        ),
+        (
+            "/v1/decisions",
+            decisions,
+            decisions_response,
+            TokenUsage {
+                input_tokens: 2050,
+                total_tokens: 2050,
+                cache_read_tokens: 1024,
+                cache_write_tokens: 512,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let response = send(path, body).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-ttt-upstream"], "decision-models");
+        let response_body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(response_body, expected);
+        let mut acc = UsageAccumulator::new();
+        acc.push_chunk(&response_body);
+        assert_eq!(acc.finish(), usage);
+    }
+
+    let response = send("/v1/decisions", json!({"model": "blocked"}))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn ttft_starts_after_the_outbound_upload_finishes() {
     use std::time::Duration;
     use tokio::sync::{Notify, oneshot};

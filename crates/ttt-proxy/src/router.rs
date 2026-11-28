@@ -1166,6 +1166,8 @@ fn is_concrete_action_path(path: &str) -> bool {
     path.ends_with("/chat/completions")
         || path.ends_with("/messages")
         || path.ends_with("/responses")
+        || path.ends_with("/decisions")
+        || path.ends_with("/systemone")
         || path.contains(":generateContent")
         || path.contains(":streamGenerateContent")
 }

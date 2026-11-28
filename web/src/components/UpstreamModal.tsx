@@ -54,6 +54,8 @@ interface ProviderCatalogItem {
 const ALL_PROTOCOLS: { value: ProtocolFamily; label: string; defaultEndpoint: string }[] = [
   { value: "openai", label: "OpenAI Chat", defaultEndpoint: "/v1/chat/completions" },
   { value: "openai_responses", label: "OpenAI Responses", defaultEndpoint: "/v1/responses" },
+  { value: "openai_decisions", label: "OpenAI Decisions", defaultEndpoint: "/v1/decisions" },
+  { value: "systemone", label: "System One", defaultEndpoint: "/v1/systemone" },
   { value: "anthropic", label: "Anthropic Messages", defaultEndpoint: "/v1/messages" },
   { value: "gemini", label: "Google Gemini", defaultEndpoint: "/v1beta" },
   { value: "antigravity", label: "Google Antigravity", defaultEndpoint: "/v1internal:generateContent" },
@@ -263,7 +265,7 @@ const PROVIDER_CATALOG: ProviderCatalogItem[] = [
     title: "OpenCode Go",
     badge: "多协议直通",
     logo: "opencode",
-    desc: "opencode.ai/zen/go 订阅套餐，支持 OpenAI / Responses / Anthropic 协议",
+    desc: "OpenCode Go 订阅，支持对话与决策模型",
     authMode: "api_key",
     defaultName: "opencode-go",
     baseUrl: "https://opencode.ai/zen/go",
@@ -272,6 +274,8 @@ const PROVIDER_CATALOG: ProviderCatalogItem[] = [
       { protocol: "openai", endpoint: "/v1/chat/completions" },
       { protocol: "openai_responses", endpoint: "/v1/responses" },
       { protocol: "anthropic", endpoint: "/v1/messages" },
+      { protocol: "systemone", endpoint: "https://opencode.ai/inference/go/systemone/v1/systemone" },
+      { protocol: "openai_decisions", endpoint: "https://opencode.ai/inference/go/openai/v1/decisions" },
     ],
     headerName: "authorization",
     headerPrefix: "Bearer ",
@@ -283,6 +287,9 @@ const PROVIDER_CATALOG: ProviderCatalogItem[] = [
       "kimi-k2.6",
       "glm-5.3-flash",
       "glm-5.2",
+      "jev-1.14",
+      "gemini-decision-1",
+      "gpt-6-luna-decision",
     ],
     protocolHeaders: {
       anthropic: {
@@ -809,13 +816,15 @@ export function UpstreamModal({ initial, antigravityOAuthDefaults, onClose, onSa
         protocol_endpoints[row.protocol] = ep;
       }
     }
-    const endpointPairs = Object.entries(protocol_endpoints);
-    if (endpointPairs.length === 0) {
+    const [firstProtocol] = Object.keys(protocol_endpoints) as ProtocolFamily[];
+    if (!firstProtocol) {
       setError("请至少填写一个协议端点（Endpoint）");
       return;
     }
 
-    const [primaryProtocol] = endpointPairs[0] as [ProtocolFamily, string];
+    const primaryProtocol = initial && protocol_endpoints[initial.protocol]
+      ? initial.protocol
+      : firstProtocol;
 
     const quota: QuotaMonitorConfig | null =
       !quotaEnabled || quotaProbe !== "auto" || quotaAccountId.trim() || quotaCustomUrl.trim()
@@ -1228,11 +1237,13 @@ export function UpstreamModal({ initial, antigravityOAuthDefaults, onClose, onSa
                           value={row.protocol}
                           onChange={(e) => {
                             const p = e.target.value as ProtocolFamily;
-                            const defEp =
-                              ALL_PROTOCOLS.find((x) => x.value === p)?.defaultEndpoint ??
-                              row.endpoint;
+                            const previousDefault = ALL_PROTOCOLS.find((x) => x.value === row.protocol)?.defaultEndpoint;
+                            const defaultEndpoint = ALL_PROTOCOLS.find((x) => x.value === p)?.defaultEndpoint ?? "";
+                            const endpoint = !row.endpoint || row.endpoint === previousDefault
+                              ? defaultEndpoint
+                              : row.endpoint;
                             const next = [...endpoints];
-                            next[idx] = { protocol: p, endpoint: row.endpoint || defEp };
+                            next[idx] = { protocol: p, endpoint };
                             setEndpoints(next);
                           }}
                         >
@@ -1251,7 +1262,7 @@ export function UpstreamModal({ initial, antigravityOAuthDefaults, onClose, onSa
                             next[idx] = { ...row, endpoint: e.target.value };
                             setEndpoints(next);
                           }}
-                          placeholder="/v1/chat/completions"
+                          placeholder={ALL_PROTOCOLS.find((p) => p.value === row.protocol)?.defaultEndpoint}
                         />
                         {endpoints.length > 1 && (
                           <button

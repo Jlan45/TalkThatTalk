@@ -248,6 +248,12 @@ pub enum ProtocolFamily {
     /// OpenAI Responses / Codex (`/v1/responses`)
     #[serde(rename = "openai_responses", alias = "codex")]
     OpenAiResponses,
+    /// OpenAI Decisions (`/v1/decisions`).
+    #[serde(rename = "openai_decisions")]
+    OpenAiDecisions,
+    /// System One decision models (`/v1/systemone`).
+    #[serde(rename = "systemone")]
+    SystemOne,
     /// Anthropic Messages / Claude Code (`/v1/messages`)
     #[serde(rename = "anthropic", alias = "claude")]
     Anthropic,

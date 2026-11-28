@@ -24,7 +24,7 @@ impl TokenUsage {
 /// Incremental line-based SSE / JSON usage extractor supporting:
 /// - OpenAI Chat / DeepSeek / Volcengine / Qwen / OpenRouter
 ///   (`usage.prompt_tokens`, `prompt_tokens_details.cached_tokens`, `prompt_cache_hit_tokens`)
-/// - OpenAI Responses / Codex (`usage.input_tokens`, `input_tokens_details.cached_tokens`)
+/// - OpenAI Responses / Decisions and System One (`usage.input_tokens`, `input_tokens_details`)
 /// - Anthropic / Claude Code (`message_start` / `message_delta`, normalizing additive
 ///   `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`)
 /// - Google Gemini / Antigravity (`usageMetadata.promptTokenCount`, `cachedContentTokenCount`)
@@ -136,10 +136,14 @@ impl UsageAccumulator {
         if let Some(v) = u.total_tokens {
             self.usage.total_tokens = v;
         }
+        let input_details = u.input_tokens_details.as_ref();
+        if let Some(v) = input_details.and_then(|d| d.cache_write_tokens) {
+            self.usage.cache_write_tokens = v;
+        }
         if let Some(v) = u
             .prompt_tokens_details
             .and_then(|d| d.cached_tokens)
-            .or_else(|| u.input_tokens_details.and_then(|d| d.cached_tokens))
+            .or_else(|| input_details.and_then(|d| d.cached_tokens))
             .or(u.prompt_cache_hit_tokens)
         {
             self.usage.cache_read_tokens = v;
@@ -197,6 +201,7 @@ struct NestedUsage {
 #[derive(Deserialize)]
 struct TokenDetails {
     cached_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]

@@ -1,4 +1,11 @@
-export type ProtocolFamily = "openai" | "openai_responses" | "anthropic" | "gemini" | "antigravity";
+export type ProtocolFamily =
+  | "openai"
+  | "openai_responses"
+  | "openai_decisions"
+  | "systemone"
+  | "anthropic"
+  | "gemini"
+  | "antigravity";
 export type OAuthPreset = "codex" | "claude_code" | "antigravity" | "custom";
 export type PromptCacheMode =
   | "auto"

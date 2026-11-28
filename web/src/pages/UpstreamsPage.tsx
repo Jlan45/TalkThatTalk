@@ -180,6 +180,8 @@ export function UpstreamsPage({ currentUser }: Props) {
           <option value="all">全部协议</option>
           <option value="openai">OpenAI Chat</option>
           <option value="openai_responses">Codex / Responses</option>
+          <option value="openai_decisions">OpenAI Decisions</option>
+          <option value="systemone">System One</option>
           <option value="anthropic">Anthropic / Claude</option>
           <option value="gemini">Google Gemini</option>
         </select>

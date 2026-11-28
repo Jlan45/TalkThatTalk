@@ -29,6 +29,10 @@ pub fn detect_ingress_protocol(path: &str) -> Option<ProtocolFamily> {
         Some(ProtocolFamily::OpenAi)
     } else if path.ends_with("/responses") {
         Some(ProtocolFamily::OpenAiResponses)
+    } else if path.ends_with("/decisions") {
+        Some(ProtocolFamily::OpenAiDecisions)
+    } else if path.ends_with("/systemone") {
+        Some(ProtocolFamily::SystemOne)
     } else if path.ends_with("/messages") || is_anthropic_count_tokens(path) {
         Some(ProtocolFamily::Anthropic)
     } else if path.contains(":generateContent") || path.contains(":streamGenerateContent") {

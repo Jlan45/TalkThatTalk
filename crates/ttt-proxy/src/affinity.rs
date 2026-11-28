@@ -149,7 +149,12 @@ impl AffinityExtractor {
 
         // Tier 2: Protocol-native body session fields (head 8KB + tail 8KB bounded scan).
         match ingress_proto {
-            Some(ProtocolFamily::OpenAi) | Some(ProtocolFamily::OpenAiResponses) | None => {
+            Some(
+                ProtocolFamily::OpenAi
+                | ProtocolFamily::OpenAiResponses
+                | ProtocolFamily::OpenAiDecisions,
+            )
+            | None => {
                 if let Some(val) = scan_bounded_top_string(raw_body, b"\"prompt_cache_key\"")
                     && let Some(norm) = normalize_session_value(&val)
                 {
@@ -1224,6 +1229,18 @@ mod tests {
             .extract(&empty_h, chat_body, Some(ProtocolFamily::OpenAi), None, Some("gpt-4o"))
             .unwrap();
         assert_eq!(c2.source, "body:prompt_cache_key");
+
+        let decision = ext
+            .extract(
+                &empty_h,
+                br#"{"model":"jev-1.14","prompt_cache_key":"decision-cache"}"#,
+                Some(ProtocolFamily::OpenAiDecisions),
+                None,
+                Some("jev-1.14"),
+            )
+            .unwrap();
+        assert_eq!(decision.source, "body:prompt_cache_key");
+        assert_eq!(decision.session_id, "decision-cache");
 
         // OpenRouter body-level `session_id`
         let or_body = br#"{"model":"openai/gpt-4o","session_id":"or-session-9911","messages":[{"role":"user","content":"hi"}]}"#;

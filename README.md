@@ -16,6 +16,7 @@
 ### 2. 多协议支持与互转（`ttt-protocol`）
 - 支持 **OpenAI Chat Completions**（`/v1/chat/completions`）、**OpenAI Responses**（`/v1/responses`）、**Anthropic Messages**（`/v1/messages`）、**Google Gemini** 以及 **OpenCode Go** 接入。
 - 同协议走零拷贝直通；跨协议（如 OpenAI ↔ Anthropic、OpenAI ↔ Gemini、OpenAI Chat ↔ Responses）自动完成请求与流式 SSE 事件转换。
+- 决策模型支持 **System One**（`/v1/systemone`）和 **OpenAI Decisions**（`/v1/decisions`）原生透传。
 
 ### 3. 双模式上游鉴权（`ttt-auth`）
 - **API Key 模式**：无锁轮询多 Key 池（预编码 `HeaderValue`，热路径零分配），支持独立 Key 输入块管理与单 Key `429` 冷却摘除。
@@ -130,6 +131,24 @@ Claude Code 建议使用控制台的「Anthropic API · Claude Code」渠道。C
 Antigravity 预设沿用 `pi-antigravity 0.15.0` 发布包中的桌面 OAuth Client ID（App ID）、配套 Client Secret 和授权范围。Release 构建会导入默认客户端，保存渠道即可发起授权。控制台显示实际使用的 App ID。离线构建或使用自己的 OAuth 应用时，可为渠道填写配套的 Client ID 和 Client Secret，或在服务端同时设置 `ANTIGRAVITY_CLIENT_ID` 和 `ANTIGRAVITY_CLIENT_SECRET`。通过安装脚本部署时，可将环境变量写入仅管理员可读的 `/etc/talkthattalk/environment`，再重启服务。默认 Redirect URI 为 `http://localhost:51121/oauth-callback`，也可填写与 OAuth 客户端配置一致的地址。授权后网关会发现并保存账号的 Project ID，供模型请求和后续令牌刷新使用。
 
 客户端可用 `X-TTT-Preferred-Upstream` 为本次模型请求指定优先渠道。例如 `-H 'X-TTT-Preferred-Upstream: volcengine-agent-plan'`。值填写控制台的渠道名称，中文名称可用 UTF-8 百分号编码。渠道不存在、不支持当前模型、无权使用或处于降级状态时，网关沿用默认路由。响应头 `X-TTT-Upstream` 返回实际使用的渠道。
+
+### OpenCode Go 决策模型
+
+新建渠道时选择「OpenCode Go」预设，填入 Go API Key 即可使用决策模型。对于已保存的 Go 渠道，在「协议端点」添加所需的完整上游 URL，并通过「获取模型」或手动添加 `jev-1.14`、`gemini-decision-1`、`gpt-6-luna-decision`。
+
+| 渠道协议 | 网关入口 | OpenCode Go 上游 URL |
+| --- | --- | --- |
+| `systemone` | `POST /v1/systemone` | `https://opencode.ai/inference/go/systemone/v1/systemone` |
+| `openai_decisions` | `POST /v1/decisions` | `https://opencode.ai/inference/go/openai/v1/decisions` |
+
+客户端使用 TalkThatTalk 的 API Key，向对应入口发送 JSON。System One 使用 `state` 和以问题名为键的 `questions` 对象。OpenAI Decisions 使用 `input` 和 `questions` 数组。这两个入口都返回上游的结构化 JSON 答案。 [OpenCode Go 决策模型文档](https://opencode.ai/zh/docs/console/go#decision-models)
+
+```bash
+curl http://127.0.0.1:18080/v1/decisions \
+  -H "Authorization: Bearer $TTT_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"jev-1.14","input":"包裹迟到了三天","questions":[{"name":"late","type":"predicate","instructions":"这条消息是否提到包裹迟到？"}]}'
+```
 
 ### 3. 运行测试与代码检查
 

@@ -4,9 +4,12 @@ import type {
   AuthUser,
   ClientKeysResponse,
   GatewayStatsSnapshot,
+  ModelInventory,
+  ModelRoutePreview,
   OAuthAuthorizeResponse,
   ProxyImportResult,
   ProxyView,
+  ProtocolFamily,
   UpsertClientKeyPayload,
   UpstreamView,
   UserItem,
@@ -272,6 +275,14 @@ export const gatewayApi = {
 
   listPlaygroundModels: (signal?: AbortSignal) =>
     request<{ data: { id: string }[] }>("/playground/models", { signal }),
+
+  listModels: (signal?: AbortSignal) => request<ModelInventory>("/models", { signal }),
+
+  previewModelRoute: (model: string, protocol?: ProtocolFamily, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ model });
+    if (protocol) params.set("protocol", protocol);
+    return request<ModelRoutePreview>(`/models/route-preview?${params}`, { signal });
+  },
 
   streamPlaygroundChat: (
     model: string,

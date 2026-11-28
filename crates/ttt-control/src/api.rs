@@ -28,6 +28,7 @@ use ttt_proxy::{AccessPolicy, ProxyBody, ProxyEngine};
 
 use crate::db::{GatewayDb, UserRecord};
 use crate::metrics::MetricsStore;
+use crate::model_catalog::{INGRESS_PROTOCOLS, ModelCatalog};
 use crate::proxy_subscription::fetch_subscription;
 use crate::quota::{QuotaMonitor, fetch_antigravity_models, resolve_probe_kind};
 
@@ -301,6 +302,7 @@ pub struct ControlPlane {
     engine: Arc<ProxyEngine>,
     metrics: Arc<MetricsStore>,
     quota_monitor: Arc<QuotaMonitor>,
+    model_catalog: ModelCatalog,
     pkce_sessions: Mutex<HashMap<String, PendingPkceSession>>,
     proxy_updates: Mutex<()>,
     upstream_updates: Mutex<()>,
@@ -351,6 +353,7 @@ impl ControlPlane {
             engine,
             metrics,
             quota_monitor,
+            model_catalog: ModelCatalog::new(),
             pkce_sessions: Mutex::new(HashMap::new()),
             proxy_updates: Mutex::new(()),
             upstream_updates: Mutex::new(()),
@@ -413,6 +416,20 @@ impl ControlPlane {
         let resp = match (method, path.as_str()) {
             (Method::POST, "/api/v1/auth/logout") => self.auth_logout(req.headers()).await,
             (Method::PUT, "/api/v1/auth/password") => self.auth_change_password(&caller, req).await,
+            (Method::GET, "/api/v1/models" | "/api/v1/models/route-preview") => {
+                if !auth_initialized {
+                    return Ok(json_error(StatusCode::UNAUTHORIZED, "请先登录控制台"));
+                }
+                let policy = caller.into_access_policy();
+                if path == "/api/v1/models" {
+                    json_ok(
+                        &self.model_catalog.inventory(self.engine.router(), &policy).await,
+                    )
+                } else {
+                    self.preview_model_route(req.uri().query().unwrap_or(""), &policy)
+                        .await
+                }
+            }
             (Method::GET, "/api/v1/playground/models")
             | (Method::POST, "/api/v1/playground/chat/completions") => {
                 if !auth_initialized {
@@ -1381,6 +1398,30 @@ impl ControlPlane {
             }
             Err(err) => json_error(StatusCode::BAD_GATEWAY, &err.to_string()),
         }
+    }
+
+    async fn preview_model_route(&self, query: &str, policy: &AccessPolicy) -> Response<ProxyBody> {
+        let params: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        let Some(model) = params
+            .get("model")
+            .map(|id| id.as_ref())
+            .filter(|id| !id.trim().is_empty() && *id != "*")
+        else {
+            return json_error(StatusCode::BAD_REQUEST, "请输入具体的模型 ID");
+        };
+        let protocol = match params.get("protocol") {
+            Some(protocol) => match serde_json::from_value::<ProtocolFamily>(json!(protocol)) {
+                Ok(protocol) if INGRESS_PROTOCOLS.contains(&protocol) => Some(protocol),
+                _ => return json_error(StatusCode::BAD_REQUEST, "不支持的入口协议"),
+            },
+            None => None,
+        };
+        if !policy.allows_model(Some(model)) {
+            return json_error(StatusCode::FORBIDDEN, "此账号无权使用该模型");
+        }
+        json_ok(
+            &self.model_catalog.preview(self.engine.router(), policy, model, protocol).await,
+        )
     }
 
     async fn fetch_models_adhoc(&self, req: Request<Incoming>) -> Response<ProxyBody> {

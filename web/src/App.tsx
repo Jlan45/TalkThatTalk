@@ -7,6 +7,7 @@ import {
   IconGlobe,
   IconKey,
   IconLogs,
+  IconModels,
   IconMoon,
   IconPlay,
   IconShield,
@@ -17,6 +18,8 @@ import { DashboardPage } from "./pages/DashboardPage";
 import { KeysPage } from "./pages/KeysPage";
 import { LoginPage } from "./pages/LoginPage";
 import { LogsPage } from "./pages/LogsPage";
+import { ModelsPage } from "./pages/ModelsPage";
+import { ModelRoutePage } from "./pages/ModelRoutePage";
 import { PlaygroundPage } from "./pages/PlaygroundPage";
 import { ProxiesPage } from "./pages/ProxiesPage";
 import { UpstreamsPage } from "./pages/UpstreamsPage";
@@ -26,6 +29,7 @@ import type { AuthUser } from "./types/gateway";
 const ALL_NAV_ITEMS = [
   { path: "/", label: "概览", end: true, adminOnly: false, icon: <IconDashboard width={15} height={15} /> },
   { path: "/upstreams", label: "渠道", end: false, adminOnly: false, icon: <IconChannels width={15} height={15} /> },
+  { path: "/models", label: "模型", end: false, adminOnly: false, icon: <IconModels width={15} height={15} /> },
   { path: "/proxies", label: "代理", end: false, adminOnly: true, icon: <IconGlobe width={15} height={15} /> },
   { path: "/keys", label: "令牌", end: false, adminOnly: false, icon: <IconKey width={15} height={15} /> },
   { path: "/users", label: "用户", end: false, adminOnly: true, icon: <IconUsers width={15} height={15} /> },
@@ -246,6 +250,8 @@ export function App() {
               element={isAdmin ? <ProxiesPage /> : <Navigate to="/" replace />}
             />
             <Route path="/keys" element={<KeysPage />} />
+            <Route path="/models" element={<ModelsPage />} />
+            <Route path="/models/route-preview" element={<ModelRoutePage />} />
             <Route
               path="/users"
               element={isAdmin ? <UsersPage currentUser={currentUser} /> : <Navigate to="/" replace />}

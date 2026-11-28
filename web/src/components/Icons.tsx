@@ -32,6 +32,12 @@ export const IconChannels = (p: IconProps) => (
   </svg>
 );
 
+export const IconModels = (p: IconProps) => (
+  <svg {...base(p)}>
+    <path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5" />
+  </svg>
+);
+
 export const IconKey = (p: IconProps) => (
   <svg {...base(p)}>
     <circle cx="7.5" cy="15.5" r="4.5" />

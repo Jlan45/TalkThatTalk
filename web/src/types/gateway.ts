@@ -6,6 +6,55 @@ export type ProtocolFamily =
   | "anthropic"
   | "gemini"
   | "antigravity";
+
+export interface ModelTokenPrice {
+  input: number | null;
+  output: number | null;
+  cache_read: number | null;
+  cache_write: number | null;
+}
+
+export interface ModelChannel {
+  id: string;
+  name: string;
+  target_model: string;
+  wildcard: boolean;
+  metadata: {
+    name: string | null;
+    kind: string | null;
+    provider: string;
+    source: "models_dev" | "opencode_go";
+    modalities: { input: string[]; output: string[] };
+    price: ModelTokenPrice | null;
+  } | null;
+}
+
+export interface CatalogModel {
+  id: string;
+  channels: ModelChannel[];
+}
+
+export interface ModelInventory {
+  models: CatalogModel[];
+  wildcard_channels: number;
+}
+
+export interface RouteCandidate extends ModelChannel {
+  protocol: ProtocolFamily;
+  native: boolean;
+  weight: number;
+  cooling_down: boolean;
+  quota_degraded: boolean;
+  reauthorization_required: boolean;
+}
+
+export interface ModelRoutePreview {
+  model: string;
+  protocol: ProtocolFamily | null;
+  available_protocols: ProtocolFamily[];
+  max_attempts: number;
+  candidates: RouteCandidate[];
+}
 export type OAuthPreset = "codex" | "claude_code" | "antigravity" | "custom";
 export type PromptCacheMode =
   | "auto"

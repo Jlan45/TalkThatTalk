@@ -534,12 +534,7 @@ impl ProxyEngine {
         }
 
         let candidates = &plan.candidates;
-        let max_attempts = candidates
-            .iter()
-            .map(|n| n.max_retries.saturating_add(1))
-            .max()
-            .unwrap_or(1)
-            .min(candidates.len());
+        let max_attempts = plan.max_attempts();
 
         let mut last_err: Option<GatewayError> = None;
 

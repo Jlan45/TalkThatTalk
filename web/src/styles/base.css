@@ -402,6 +402,90 @@ pre,
   border-bottom: none;
 }
 
+.model-page-note {
+  margin-top: 5px;
+  font-size: 12px;
+}
+
+.model-toolbar input[type="search"] {
+  width: min(100%, 285px);
+}
+
+.model-count {
+  margin-left: auto;
+  font-size: 12px;
+}
+
+.model-table, .model-route-table {
+  min-width: 820px;
+}
+
+.model-table td:first-child, .model-route-table td:nth-child(2) {
+  min-width: 165px;
+  max-width: 265px;
+  overflow-wrap: anywhere;
+}
+
+.model-id, .model-source {
+  margin-top: 3px;
+  font-size: 11px;
+}
+
+.model-price, .model-preview-link {
+  white-space: nowrap;
+}
+
+.model-partial, .model-source, .model-back {
+  color: var(--accent);
+}
+
+.model-back {
+  display: inline-block;
+  margin-bottom: 13px;
+  font-size: 13px;
+}
+
+.model-route-id {
+  overflow-wrap: anywhere;
+}
+
+.model-table .model-empty, .model-route-table .model-empty {
+  padding: 32px 16px;
+  text-align: center;
+}
+
+.model-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+}
+
+.model-wildcard-form {
+  margin-top: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.model-route-labels, .model-pair + .model-pair {
+  margin-top: 4px;
+}
+
+.model-pair {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.model-route-note {
+  margin-top: 10px;
+}
+
 /* Chips & Tags */
 .chip {
   display: inline-flex;

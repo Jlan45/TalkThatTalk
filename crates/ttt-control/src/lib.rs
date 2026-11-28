@@ -1,6 +1,7 @@
 pub mod api;
 pub mod db;
 pub mod metrics;
+mod model_catalog;
 mod proxy_subscription;
 pub mod quota;
 

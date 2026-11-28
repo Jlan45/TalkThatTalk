@@ -184,6 +184,7 @@ pub struct UpstreamNode {
     auth_config: UpstreamAuthConfig,
     pub extra_headers: Vec<(HeaderName, HeaderValue)>,
     pub protocol_headers: HashMap<ProtocolFamily, Vec<(HeaderName, HeaderValue)>>,
+    pub models: Vec<String>,
     pub model_mapping: HashMap<String, String>,
     pub default_cooldown_secs: u64,
     pub max_retries: usize,
@@ -311,6 +312,7 @@ impl UpstreamNode {
             auth_config: cfg.auth.clone(),
             extra_headers,
             protocol_headers,
+            models: cfg.models.clone(),
             model_mapping: cfg.model_mapping.clone(),
             default_cooldown_secs: cfg.default_cooldown_secs,
             max_retries: cfg.max_retries,
@@ -563,11 +565,6 @@ impl ModelPool {
             self.nodes.push(node);
         }
     }
-
-    #[inline]
-    fn next_ticket(&self) -> usize {
-        self.cursor.fetch_add(1, Ordering::Relaxed)
-    }
 }
 
 struct RoutingTable {
@@ -659,6 +656,17 @@ pub struct RoutePlan {
     pub blocked_by_policy: bool,
     pub primary_hrw_node: Option<String>,
     pub sticky_hit: bool,
+}
+
+impl RoutePlan {
+    pub fn max_attempts(&self) -> usize {
+        self.candidates
+            .iter()
+            .map(|node| node.max_retries.saturating_add(1))
+            .max()
+            .unwrap_or(1)
+            .min(self.candidates.len())
+    }
 }
 
 impl std::fmt::Debug for RoutePlan {
@@ -868,6 +876,35 @@ impl Router {
         policy: Option<&AccessPolicy>,
         affinity_hash: Option<u64>,
     ) -> RoutePlan {
+        self.plan_route_inner(model, ingress_proto, policy, affinity_hash, true)
+    }
+
+    /// Preview the next unpinned request without advancing round-robin or reading the sticky cache.
+    pub fn preview_route(
+        &self,
+        model: &str,
+        ingress_proto: Option<ProtocolFamily>,
+        policy: &AccessPolicy,
+    ) -> RoutePlan {
+        if !policy.allows_model(Some(model)) {
+            return RoutePlan {
+                candidates: Vec::new(),
+                blocked_by_policy: true,
+                primary_hrw_node: None,
+                sticky_hit: false,
+            };
+        }
+        self.plan_route_inner(Some(model), ingress_proto, Some(policy), None, false)
+    }
+
+    fn plan_route_inner(
+        &self,
+        model: Option<&str>,
+        ingress_proto: Option<ProtocolFamily>,
+        policy: Option<&AccessPolicy>,
+        affinity_hash: Option<u64>,
+        advance_cursor: bool,
+    ) -> RoutePlan {
         let table = self.table.load();
         let exact_pool = model.and_then(|m| table.exact.get(m));
 
@@ -951,11 +988,12 @@ impl Router {
         }
 
         let ticket = if affinity_hash.is_none() {
-            Some(
-                exact_pool
-                    .map(ModelPool::next_ticket)
-                    .unwrap_or_else(|| self.fallback_cursor.fetch_add(1, Ordering::Relaxed)),
-            )
+            let cursor = exact_pool.map_or(&self.fallback_cursor, |pool| &pool.cursor);
+            Some(if advance_cursor {
+                cursor.fetch_add(1, Ordering::Relaxed)
+            } else {
+                cursor.load(Ordering::Relaxed)
+            })
         } else {
             None
         };
@@ -1414,6 +1452,31 @@ mod tests {
             Some(&restricted),
             None,
         );
+        assert!(denied.blocked_by_policy);
+        assert!(denied.candidates.is_empty());
+    }
+
+    #[test]
+    fn preview_preserves_the_next_route_and_respects_model_and_channel_access() {
+        let configs = [
+            make_node_with("a", vec![(ProtocolFamily::OpenAi, "https://a.example/v1")], vec!["shared"], 2, None),
+            make_node_with("b", vec![(ProtocolFamily::OpenAi, "https://b.example/v1")], vec!["shared"], 1, None),
+            make_node_with("private", vec![(ProtocolFamily::OpenAi, "https://private.example/v1")], vec!["shared"], 10, Some(8)),
+        ];
+        let router = Router::new(&configs, None).unwrap();
+        let control = Router::new(&configs, None).unwrap();
+        let policy = AccessPolicy::new(Some(7), None, Some(vec!["shared".into()]));
+        let protocol = Some(ProtocolFamily::OpenAi);
+        let names = |plan: RoutePlan| plan.candidates.iter().map(|node| node.name.clone()).collect::<Vec<_>>();
+
+        for _ in 0..8 {
+            let expected = names(control.plan_route(Some("shared"), protocol, Some(&policy), None));
+            assert_eq!(expected.len(), 2);
+            assert_eq!(names(router.preview_route("shared", protocol, &policy)), expected);
+            assert_eq!(names(router.preview_route("shared", protocol, &policy)), expected);
+            assert_eq!(names(router.plan_route(Some("shared"), protocol, Some(&policy), None)), expected);
+        }
+        let denied = router.preview_route("restricted", protocol, &policy);
         assert!(denied.blocked_by_policy);
         assert!(denied.candidates.is_empty());
     }

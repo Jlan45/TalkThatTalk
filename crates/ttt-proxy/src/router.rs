@@ -1069,23 +1069,30 @@ impl Router {
         let now = now_epoch_ms();
         let eligible = |node: &UpstreamNode| {
             !node.is_degraded(now, self.routing_config.quota_aware)
+                && !node
+                    .auth
+                    .oauth_manager()
+                    .is_some_and(|mgr| mgr.current_state().reauthorization_required)
                 && native_protocol.is_none_or(|protocol| node.supports_protocol(protocol))
         };
         let find = |selector: &str| {
-            let table = self.table.load();
-            let id = if table.all_nodes.iter().any(|node| node.id == selector) {
-                selector
-            } else {
-                let mut matches = table.all_nodes.iter().filter(|node| node.name == selector);
-                let unique = matches.next()?;
-                if matches.next().is_some() {
-                    return None;
-                }
-                &unique.id
-            };
-            plan.candidates
+            if let Some(pos) = plan
+                .candidates
                 .iter()
-                .position(|node| node.id == id && eligible(node))
+                .position(|node| node.id == selector && eligible(node))
+            {
+                return Some(pos);
+            }
+            let mut matches = plan
+                .candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| node.name == selector);
+            let (idx, node) = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            eligible(node).then_some(idx)
         };
         let index = find(preferred).or_else(|| {
             if !preferred.as_bytes().contains(&b'%') {
@@ -1562,6 +1569,29 @@ mod tests {
         first.name = "renamed".into();
         router.reload(&[first, second.clone()]).unwrap();
         assert_eq!(plan(Some(&policy)).candidates[0].id, second.id);
+    }
+
+    #[test]
+    fn same_named_private_channels_do_not_conflict_across_users() {
+        let endpoint = vec![(ProtocolFamily::Anthropic, "https://api.anthropic.com")];
+        let mut user1_ch = make_node_with("claude", endpoint.clone(), vec!["claude-sonnet-4"], 1, Some(1));
+        user1_ch.id = "up_user1".into();
+        let mut user2_ch = make_node_with("claude", endpoint.clone(), vec!["claude-sonnet-4"], 1, Some(2));
+        user2_ch.id = "up_user2".into();
+        let mut global_ch = make_node_with("backup", endpoint, vec!["claude-sonnet-4"], 10, None);
+        global_ch.id = "up_global".into();
+
+        let router = Router::new(&[user1_ch, user2_ch, global_ch], None).unwrap();
+        let policy_user1 = AccessPolicy::new(Some(1), None, None);
+        let mut plan = router.plan_route(
+            Some("claude-sonnet-4"),
+            Some(ProtocolFamily::Anthropic),
+            Some(&policy_user1),
+            None,
+        );
+        assert_eq!(plan.candidates.len(), 2);
+        assert!(router.prefer_upstream(&mut plan, "claude", None));
+        assert_eq!(plan.candidates[0].id, "up_user1");
     }
 
     #[test]

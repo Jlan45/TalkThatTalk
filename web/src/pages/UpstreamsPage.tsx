@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { gatewayApi } from "../api/client";
-import { IconPlus, IconRefresh } from "../components/Icons";
+import { IconCopy, IconPlus, IconRefresh } from "../components/Icons";
 import { OAuthLoginModal } from "../components/OAuthLoginModal";
 import { detectProviderLogo, ProviderLogo } from "../components/ProviderLogos";
 import { UpstreamModal } from "../components/UpstreamModal";
@@ -48,6 +48,17 @@ export function UpstreamsPage({ currentUser }: Props) {
   const [oauthTarget, setOauthTarget] = useState<{ id: string; name: string } | null>(null);
   const [expandedModels, setExpandedModels] = useState<Record<string, boolean>>({});
   const [refreshingQuota, setRefreshingQuota] = useState<Record<string, boolean>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const copyChannelId = async (id: string) => {
+    try {
+      await navigator.clipboard.writeText(id);
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
+    } catch {
+      setError("复制渠道 ID 失败");
+    }
+  };
 
   const load = async () => {
     try {
@@ -273,6 +284,38 @@ export function UpstreamsPage({ currentUser }: Props) {
                           }}
                         >
                           {up.base_url}
+                        </div>
+                        <div
+                          className="muted mono"
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 4,
+                            fontSize: 11,
+                            marginTop: 2,
+                          }}
+                        >
+                          <span
+                            title={up.id}
+                            style={{
+                              maxWidth: 190,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            ID: {up.id}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{ padding: "1px 5px", fontSize: 11, lineHeight: 1.3 }}
+                            title="复制渠道 ID"
+                            onClick={() => void copyChannelId(up.id)}
+                          >
+                            <IconCopy width={11} height={11} />
+                            {copiedId === up.id ? "已复制" : "复制"}
+                          </button>
                         </div>
                       </div>
                     </div>

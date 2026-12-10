@@ -431,7 +431,7 @@ pre,
   font-size: 11px;
 }
 
-.model-price, .model-preview-link {
+.model-price, .model-limit, .model-preview-link {
   white-space: nowrap;
 }
 

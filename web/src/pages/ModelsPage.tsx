@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { gatewayApi } from "../api/client";
 import { IconRefresh } from "../components/Icons";
-import { ModalityList, ModelPrice, modalityLabel, modalityType } from "../components/ModelMetadata";
+import { ModalityList, ModelLimit, ModelPrice, modalityLabel, modalityType } from "../components/ModelMetadata";
 import type { ModelInventory } from "../types/gateway";
 
 const PAGE_SIZE = 20;
@@ -85,7 +85,7 @@ export function ModelsPage() {
         <div className="table-wrap">
           <table className="table model-table">
             <thead><tr>
-              <th scope="col">模型</th><th scope="col">输入模态</th><th scope="col">输出模态</th>
+              <th scope="col">模型</th><th scope="col">上下文</th><th scope="col">输入模态</th><th scope="col">输出模态</th>
               <th scope="col">输入价格</th><th scope="col">输出价格</th><th scope="col">渠道</th><th scope="col">路由</th>
             </tr></thead>
             <tbody>
@@ -95,6 +95,7 @@ export function ModelsPage() {
                     <strong>{model.name ?? model.id}</strong>
                     {model.name && model.name !== model.id && <div className="muted mono model-id">{model.id}</div>}
                   </td>
+                  <td><ModelLimit channels={model.channels} field="context" /></td>
                   <td><ModalityList values={model.input} /></td>
                   <td><ModalityList values={model.output} /></td>
                   <td><ModelPrice channels={model.channels} field="input" /></td>
@@ -118,7 +119,7 @@ export function ModelsPage() {
                   </td>
                 </tr>
               ))}
-              {!visible.length && <tr><td colSpan={7} className="muted model-empty">
+              {!visible.length && <tr><td colSpan={8} className="muted model-empty">
                 {loading ? "正在读取渠道和模型目录…" : !inventory ? "模型目录暂不可用" : models.length ? "没有符合筛选条件的模型" : "暂无可列出的模型"}
               </td></tr>}
             </tbody>

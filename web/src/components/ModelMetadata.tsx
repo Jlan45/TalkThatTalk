@@ -1,4 +1,4 @@
-import type { ModelChannel, ModelTokenPrice, ProtocolFamily } from "../types/gateway";
+import type { ModelChannel, ModelTokenLimit, ModelTokenPrice, ProtocolFamily } from "../types/gateway";
 
 const MODALITY_LABELS: Record<string, string> = {
   text: "文本", image: "图像", audio: "音频", video: "视频", pdf: "PDF",
@@ -44,6 +44,35 @@ export function ModalityList({ values }: { values: string[] }) {
         <span className="chip" key={type} title={[...formats].join(", ")}>{modalityLabel(type)}</span>
       ))}
     </div>
+  );
+}
+
+function formatTokenCount(value: number): string {
+  if (value >= 1_048_576 && value % 1_048_576 === 0) return `${value / 1_048_576}M`;
+  if (value >= 1_000_000 && value % 1_000_000 === 0) return `${value / 1_000_000}M`;
+  if (value >= 1024 && value % 1024 === 0) return `${value / 1024}K`;
+  if (value >= 1000 && value % 1000 === 0) return `${value / 1000}K`;
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  if (value >= 1000) return `${(value / 1000).toFixed(value >= 10_000 ? 0 : 1).replace(/\.0$/, "")}K`;
+  return String(value);
+}
+
+export function ModelLimit({ channels, field }: { channels: ModelChannel[]; field: keyof ModelTokenLimit }) {
+  const limits = channels.flatMap((channel) => {
+    const limit = channel.metadata?.limit?.[field];
+    return limit == null ? [] : [limit];
+  });
+  if (!limits.length) return <span className="muted">未知</span>;
+  const min = Math.min(...limits);
+  const max = Math.max(...limits);
+  const exact = min === max
+    ? min.toLocaleString("en-US")
+    : `${min.toLocaleString("en-US")}–${max.toLocaleString("en-US")}`;
+  return (
+    <span className="mono model-limit" title={`${exact} tokens`}>
+      {formatTokenCount(min)}{min !== max ? `–${formatTokenCount(max)}` : ""}
+      {limits.length < channels.length && <span className="model-partial" title="部分渠道未提供公开上下文限制"> 部分</span>}
+    </span>
   );
 }
 

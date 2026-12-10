@@ -50,6 +50,8 @@ struct PublicModel {
     #[serde(default)]
     modalities: Modalities,
     #[serde(default)]
+    limit: Value,
+    #[serde(default)]
     cost: Value,
 }
 
@@ -59,6 +61,26 @@ struct Modalities {
     input: Vec<String>,
     #[serde(default)]
     output: Vec<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct TokenLimit {
+    context: Option<u64>,
+    input: Option<u64>,
+    output: Option<u64>,
+}
+
+impl TokenLimit {
+    fn from_catalog(limit: &Value) -> Option<Self> {
+        let count = |key| limit.get(key).and_then(Value::as_u64).filter(|n| *n > 0);
+        let parsed = Self {
+            context: count("context"),
+            input: count("input"),
+            output: count("output"),
+        };
+        (parsed.context.is_some() || parsed.input.is_some() || parsed.output.is_some())
+            .then_some(parsed)
+    }
 }
 
 #[derive(Serialize)]
@@ -95,6 +117,7 @@ struct ModelMetadata {
     provider: String,
     source: &'static str,
     modalities: Modalities,
+    limit: Option<TokenLimit>,
     price: Option<TokenPrice>,
 }
 
@@ -471,6 +494,7 @@ impl Directory {
                     provider: provider.name.clone(),
                     source,
                     modalities: public.modalities.clone(),
+                    limit: TokenLimit::from_catalog(&public.limit),
                     price: node
                         .auth
                         .oauth_manager()
@@ -527,4 +551,70 @@ fn is_decision_protocol(protocol: ProtocolFamily) -> bool {
         protocol,
         ProtocolFamily::SystemOne | ProtocolFamily::OpenAiDecisions
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ttt_core::UpstreamConfig;
+
+    #[test]
+    fn token_limit_extracts_positive_context_input_and_output() {
+        let limit = TokenLimit::from_catalog(&serde_json::json!({
+            "context": 1000000,
+            "input": 900000,
+            "output": 384000,
+        }))
+        .expect("limit should be parsed");
+        assert_eq!(limit.context, Some(1_000_000));
+        assert_eq!(limit.input, Some(900_000));
+        assert_eq!(limit.output, Some(384_000));
+
+        assert!(TokenLimit::from_catalog(&serde_json::json!({ "context": 0 })).is_none());
+        assert!(TokenLimit::from_catalog(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn directory_channel_populates_model_limit_from_catalog() {
+        let cfg: UpstreamConfig = serde_json::from_value(serde_json::json!({
+            "id": "openai-main",
+            "name": "OpenAI",
+            "base_url": "https://api.openai.com/v1",
+            "protocol": "openai",
+            "models": ["gpt-5"],
+            "auth": {
+                "type": "api_key",
+                "keys": ["sk-test"]
+            }
+        }))
+        .unwrap();
+        let node = UpstreamNode::from_config(&cfg, None).unwrap();
+        let providers: Providers = serde_json::from_value(serde_json::json!({
+            "openai": {
+                "name": "OpenAI",
+                "models": {
+                    "gpt-5": {
+                        "name": "GPT-5",
+                        "limit": { "context": 400000, "output": 128000 },
+                        "cost": { "input": 1.25, "output": 10.0 }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let directory = Directory {
+            dev: Arc::new(providers),
+            go: Arc::default(),
+        };
+
+        let channel = directory.channel(&node, "gpt-5", Some(ProtocolFamily::OpenAi));
+        let limit = channel
+            .metadata
+            .expect("metadata should exist")
+            .limit
+            .expect("limit should exist");
+        assert_eq!(limit.context, Some(400_000));
+        assert_eq!(limit.input, None);
+        assert_eq!(limit.output, Some(128_000));
+    }
 }

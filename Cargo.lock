@@ -6137,7 +6137,6 @@ dependencies = [
  "bytes",
  "http",
  "http-body-util",
- "hyper",
  "hyper-rustls",
  "hyper-util",
  "rand 0.8.6",
@@ -6196,11 +6195,9 @@ name = "ttt-protocol"
 version = "0.0.10"
 dependencies = [
  "bytes",
- "http",
  "http-body",
  "memchr",
  "pin-project-lite",
- "serde",
  "serde_json",
  "ttt-core",
 ]

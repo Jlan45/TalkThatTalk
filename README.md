@@ -137,12 +137,15 @@ Antigravity 预设沿用 `pi-antigravity 0.15.0` 发布包中的桌面 OAuth Cli
 
 ### OpenCode Go 决策模型
 
-新建渠道时选择「OpenCode Go」预设，填入 Go API Key 即可使用决策模型。对于已保存的 Go 渠道，在「协议端点」添加所需的完整上游 URL，并通过「获取模型」或手动添加 `jev-1.14`、`gemini-decision-1`、`gpt-6-luna-decision`。
+「OpenCode Go」预设的 Base URL 为 `https://opencode.ai/inference/go`。网关将该地址与各协议的相对端点拼接。编辑旧渠道时，同时核对 Base URL 和各协议端点。填入 Go API Key 后，可通过「获取模型」或手动添加 `jev-1.14`、`gemini-decision-1`、`gpt-6-luna-decision`。
 
-| 渠道协议 | 网关入口 | OpenCode Go 上游 URL |
+| 渠道协议 | 网关入口 | OpenCode Go 相对端点 |
 | --- | --- | --- |
-| `systemone` | `POST /v1/systemone` | `https://opencode.ai/inference/go/systemone/v1/systemone` |
-| `openai_decisions` | `POST /v1/decisions` | `https://opencode.ai/inference/go/openai/v1/decisions` |
+| `openai` | `POST /v1/chat/completions` | `/openai/v1/chat/completions` |
+| `openai_responses` | `POST /v1/responses` | `/openai/v1/responses` |
+| `anthropic` | `POST /v1/messages` | `/anthropic/v1/messages` |
+| `systemone` | `POST /v1/systemone` | `/systemone/v1/systemone` |
+| `openai_decisions` | `POST /v1/decisions` | `/openai/v1/decisions` |
 
 客户端使用 TalkThatTalk 的 API Key，向对应入口发送 JSON。System One 使用 `state` 和以问题名为键的 `questions` 对象。OpenAI Decisions 使用 `input` 和 `questions` 数组。这两个入口都返回上游的结构化 JSON 答案。 [OpenCode Go 决策模型文档](https://opencode.ai/zh/docs/console/go#decision-models)
 

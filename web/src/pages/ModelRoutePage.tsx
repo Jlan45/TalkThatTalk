@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { gatewayApi } from "../api/client";
 import { IconRefresh } from "../components/Icons";
-import { ModalityList, ModelPrice, ModelSource, PROTOCOL_LABELS } from "../components/ModelMetadata";
+import { ModalityList, ModelLimit, ModelPrice, ModelSource, PROTOCOL_LABELS } from "../components/ModelMetadata";
 import type { ModelRoutePreview, ProtocolFamily, RouteCandidate } from "../types/gateway";
 
 function CandidateStatus({ candidate }: { candidate: RouteCandidate }) {
@@ -79,7 +79,7 @@ export function ModelRoutePage() {
             <table className="table model-route-table">
               <thead><tr>
                 <th scope="col">顺序</th><th scope="col">渠道 / 上游模型</th><th scope="col">转发协议</th><th scope="col">状态</th>
-                <th scope="col">权重</th><th scope="col">输入 / 输出模态</th><th scope="col">输入 / 输出价格</th>
+                <th scope="col">权重</th><th scope="col">上下文 / 输出</th><th scope="col">输入 / 输出模态</th><th scope="col">输入 / 输出价格</th>
               </tr></thead>
               <tbody>
                 {!loading && !error && preview?.candidates.map((candidate, index) => (
@@ -100,6 +100,12 @@ export function ModelRoutePage() {
                     <td><CandidateStatus candidate={candidate} /></td>
                     <td className="mono">{candidate.weight}</td>
                     <td>
+                      <div className="model-pair"><span className="muted">上</span><ModelLimit channels={[candidate]} field="context" /></div>
+                      {candidate.metadata?.limit?.output != null && (
+                        <div className="model-pair"><span className="muted">出</span><ModelLimit channels={[candidate]} field="output" /></div>
+                      )}
+                    </td>
+                    <td>
                       <div className="model-pair"><span className="muted">入</span><ModalityList values={candidate.metadata?.modalities.input ?? []} /></div>
                       <div className="model-pair"><span className="muted">出</span><ModalityList values={candidate.metadata?.modalities.output ?? []} /></div>
                     </td>
@@ -115,7 +121,7 @@ export function ModelRoutePage() {
                     </td>
                   </tr>
                 ))}
-                {(loading || error || !preview?.candidates.length) && <tr><td colSpan={7} className="muted model-empty">
+                {(loading || error || !preview?.candidates.length) && <tr><td colSpan={8} className="muted model-empty">
                   {loading ? "正在计算候选渠道…" : error ? "预览暂不可用" : "当前入口协议没有匹配的渠道"}
                 </td></tr>}
               </tbody>

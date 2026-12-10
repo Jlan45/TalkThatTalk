@@ -61,6 +61,26 @@ const ALL_PROTOCOLS: { value: ProtocolFamily; label: string; defaultEndpoint: st
   { value: "antigravity", label: "Google Antigravity", defaultEndpoint: "/v1internal:generateContent" },
 ];
 
+const OPENCODE_GO_BASE_URL = "https://opencode.ai/inference/go";
+const OPENCODE_GO_ENDPOINTS: EndpointRow[] = [
+  { protocol: "openai", endpoint: "/openai/v1/chat/completions" },
+  { protocol: "openai_responses", endpoint: "/openai/v1/responses" },
+  { protocol: "anthropic", endpoint: "/anthropic/v1/messages" },
+  { protocol: "systemone", endpoint: "/systemone/v1/systemone" },
+  { protocol: "openai_decisions", endpoint: "/openai/v1/decisions" },
+];
+
+function defaultEndpointForBase(protocol: ProtocolFamily, baseUrl: string): string {
+  const base = baseUrl.trim().replace(/\/+$/, "");
+  const goEndpoint = OPENCODE_GO_ENDPOINTS.find((entry) => entry.protocol === protocol)?.endpoint;
+  if (goEndpoint && base === OPENCODE_GO_BASE_URL) return goEndpoint;
+  if (goEndpoint && base === "https://opencode.ai/zen/go" &&
+      (protocol === "systemone" || protocol === "openai_decisions")) {
+    return `${OPENCODE_GO_BASE_URL}${goEndpoint}`;
+  }
+  return ALL_PROTOCOLS.find((entry) => entry.value === protocol)?.defaultEndpoint ?? "";
+}
+
 const PROVIDER_CATALOG: ProviderCatalogItem[] = [
   {
     id: "codex-oauth",
@@ -268,15 +288,9 @@ const PROVIDER_CATALOG: ProviderCatalogItem[] = [
     desc: "OpenCode Go 订阅，支持对话与决策模型",
     authMode: "api_key",
     defaultName: "opencode-go",
-    baseUrl: "https://opencode.ai/zen/go",
+    baseUrl: OPENCODE_GO_BASE_URL,
     modelsPath: "/v1/models",
-    protocolEndpoints: [
-      { protocol: "openai", endpoint: "/v1/chat/completions" },
-      { protocol: "openai_responses", endpoint: "/v1/responses" },
-      { protocol: "anthropic", endpoint: "/v1/messages" },
-      { protocol: "systemone", endpoint: "https://opencode.ai/inference/go/systemone/v1/systemone" },
-      { protocol: "openai_decisions", endpoint: "https://opencode.ai/inference/go/openai/v1/decisions" },
-    ],
+    protocolEndpoints: OPENCODE_GO_ENDPOINTS,
     headerName: "authorization",
     headerPrefix: "Bearer ",
     suggestedModels: [
@@ -1054,7 +1068,7 @@ export function UpstreamModal({ initial, antigravityOAuthDefaults, onClose, onSa
                           ALL_PROTOCOLS.find((p) => !used.has(p.value)) ?? ALL_PROTOCOLS[0];
                         setEndpoints([
                           ...endpoints,
-                          { protocol: next.value, endpoint: next.defaultEndpoint },
+                          { protocol: next.value, endpoint: defaultEndpointForBase(next.value, baseUrl) },
                         ]);
                       }}
                     >
@@ -1237,10 +1251,9 @@ export function UpstreamModal({ initial, antigravityOAuthDefaults, onClose, onSa
                           value={row.protocol}
                           onChange={(e) => {
                             const p = e.target.value as ProtocolFamily;
-                            const previousDefault = ALL_PROTOCOLS.find((x) => x.value === row.protocol)?.defaultEndpoint;
-                            const defaultEndpoint = ALL_PROTOCOLS.find((x) => x.value === p)?.defaultEndpoint ?? "";
+                            const previousDefault = defaultEndpointForBase(row.protocol, baseUrl);
                             const endpoint = !row.endpoint || row.endpoint === previousDefault
-                              ? defaultEndpoint
+                              ? defaultEndpointForBase(p, baseUrl)
                               : row.endpoint;
                             const next = [...endpoints];
                             next[idx] = { protocol: p, endpoint };
@@ -1262,7 +1275,7 @@ export function UpstreamModal({ initial, antigravityOAuthDefaults, onClose, onSa
                             next[idx] = { ...row, endpoint: e.target.value };
                             setEndpoints(next);
                           }}
-                          placeholder={ALL_PROTOCOLS.find((p) => p.value === row.protocol)?.defaultEndpoint}
+                          placeholder={defaultEndpointForBase(row.protocol, baseUrl)}
                         />
                         {endpoints.length > 1 && (
                           <button

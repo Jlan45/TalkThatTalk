@@ -146,9 +146,10 @@ async fn routes_decision_requests_to_the_matching_native_endpoint() {
             },
             {
                 "name": "decision-models", "protocol": "systemone",
+                "base_url": format!("http://{upstream}/inference/go"),
                 "protocol_endpoints": {
-                    "systemone": format!("http://{upstream}/inference/go/systemone/v1/systemone"),
-                    "openai_decisions": format!("http://{upstream}/inference/go/openai/v1/decisions")
+                    "systemone": "/systemone/v1/systemone",
+                    "openai_decisions": "/openai/v1/decisions"
                 },
                 "models": ["decision-alias"], "model_mapping": {"decision-alias": "jev-1.14"},
                 "auth": {"type": "api_key", "keys": ["upstream-key"]}

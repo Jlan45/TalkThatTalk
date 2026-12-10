@@ -7,6 +7,12 @@ export type ProtocolFamily =
   | "gemini"
   | "antigravity";
 
+export interface ModelTokenLimit {
+  context: number | null;
+  input: number | null;
+  output: number | null;
+}
+
 export interface ModelTokenPrice {
   input: number | null;
   output: number | null;
@@ -25,6 +31,7 @@ export interface ModelChannel {
     provider: string;
     source: "models_dev" | "opencode_go";
     modalities: { input: string[]; output: string[] };
+    limit: ModelTokenLimit | null;
     price: ModelTokenPrice | null;
   } | null;
 }

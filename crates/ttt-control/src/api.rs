@@ -29,6 +29,7 @@ use ttt_proxy::{AccessPolicy, ProxyBody, ProxyEngine};
 use crate::db::{GatewayDb, UserRecord};
 use crate::metrics::MetricsStore;
 use crate::model_catalog::{INGRESS_PROTOCOLS, ModelCatalog};
+use crate::payload_archive::PayloadArchive;
 use crate::proxy_subscription::fetch_subscription;
 use crate::quota::{QuotaMonitor, fetch_antigravity_models, resolve_probe_kind};
 use crate::upgrade::{self, QueueError, Updater};
@@ -302,6 +303,7 @@ pub struct ControlPlane {
     db: Arc<GatewayDb>,
     engine: Arc<ProxyEngine>,
     metrics: Arc<MetricsStore>,
+    payload_archive: Option<Arc<PayloadArchive>>,
     quota_monitor: Arc<QuotaMonitor>,
     model_catalog: ModelCatalog,
     updater: Updater,
@@ -354,6 +356,7 @@ impl ControlPlane {
             db,
             engine,
             metrics,
+            payload_archive: None,
             quota_monitor,
             model_catalog: ModelCatalog::new(),
             updater: Updater::new(),
@@ -362,6 +365,11 @@ impl ControlPlane {
             upstream_updates: Mutex::new(()),
             oauth_http: OAuthHttpClient::new(),
         }
+    }
+
+    pub fn with_payload_archive(mut self, archive: Option<Arc<PayloadArchive>>) -> Self {
+        self.payload_archive = archive;
+        self
     }
 
     pub async fn handle(
@@ -485,6 +493,20 @@ impl ControlPlane {
                     .headers_mut()
                     .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
                 response
+            }
+            (Method::GET, "/api/v1/logs") => {
+                if !caller.is_admin() {
+                    return Ok(json_error(StatusCode::FORBIDDEN, "需要管理员权限"));
+                }
+                self.list_logs_admin(req.uri().query())
+            }
+            (Method::GET, p) if p.starts_with("/api/v1/logs/") && p.ends_with("/payload") => {
+                if !caller.is_admin() {
+                    return Ok(json_error(StatusCode::FORBIDDEN, "需要管理员权限"));
+                }
+                let req_id =
+                    percent_decode(&p["/api/v1/logs/".len()..p.len() - "/payload".len()]);
+                self.get_log_payload(&req_id)
             }
             (Method::GET, "/api/v1/keys") => self.list_client_keys(&caller),
             (Method::POST, "/api/v1/keys") => self.upsert_client_key(&caller, req, true).await,
@@ -2089,6 +2111,58 @@ impl ControlPlane {
                 json_ok(&json!({ "status": "deleted" }))
             }
             Ok(false) => json_error(StatusCode::NOT_FOUND, "用户不存在"),
+            Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        }
+    }
+
+    fn list_logs_admin(&self, query: Option<&str>) -> Response<ProxyBody> {
+        let limit = extract_query_param(query, "limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(100)
+            .clamp(1, 500);
+        let offset = extract_query_param(query, "offset")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let q = extract_query_param(query, "q");
+        let status = extract_query_param(query, "status");
+        match self.db.list_request_logs_admin(
+            limit,
+            offset,
+            q.as_deref(),
+            status.as_deref(),
+        ) {
+            Ok((logs, total)) => {
+                let mut response = json_ok(&json!({
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                    "logs": logs,
+                }));
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            }
+            Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        }
+    }
+
+    fn get_log_payload(&self, req_id: &str) -> Response<ProxyBody> {
+        let Some(archive) = self.payload_archive.as_ref() else {
+            return json_error(StatusCode::NOT_FOUND, "未启用请求响应留存功能");
+        };
+        match self.db.get_payload_location(req_id) {
+            Ok(Some(loc)) => match archive.read(&loc) {
+                Ok(record) => {
+                    let mut response = json_ok(&record);
+                    response
+                        .headers_mut()
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    response
+                }
+                Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+            },
+            Ok(None) => json_error(StatusCode::NOT_FOUND, "未找到该请求的留存报文"),
             Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
         }
     }

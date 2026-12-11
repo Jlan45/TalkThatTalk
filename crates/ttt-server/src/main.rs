@@ -16,10 +16,13 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use ttt_auth::TokenStore;
-use ttt_control::{ControlPlane, GatewayDb, MetricsStore};
+use ttt_control::{
+    ControlPlane, GatewayDb, MetricsStore, PayloadArchive, RequestLogEntry, RequestPayloadRecord,
+    encode_body_bytes,
+};
 use ttt_core::{
-    GatewayConfig, OAuthStorageConfig, PoolConfig, RequestId, RoutingConfig, ServerConfig,
-    TapEvent, TelemetryConfig,
+    GatewayConfig, OAuthStorageConfig, PoolConfig, ProtocolFamily, RequestId, RoutingConfig,
+    ServerConfig, TapEvent, TelemetryConfig,
 };
 use ttt_proxy::{ProxyEngine, UsageAccumulator};
 
@@ -73,6 +76,11 @@ fn load_bootstrap_config(
         && !env_db.trim().is_empty()
     {
         cfg.oauth_storage.db_path = env_db;
+    }
+    if let Ok(env_archive_dir) = std::env::var("TTT_PAYLOAD_ARCHIVE_DIR")
+        && !env_archive_dir.trim().is_empty()
+    {
+        cfg.telemetry.payload_archive_dir = Some(env_archive_dir);
     }
     if let Some(listen) = listen_override {
         cfg.server.listen_addr = listen;
@@ -184,11 +192,26 @@ async fn run_server(
     let metrics = Arc::new(MetricsStore::new());
     RequestId::resume_after(db.restore_request_metrics(&metrics)?);
 
+    let payload_archive = if config.telemetry.archive_payloads {
+        let dir = config
+            .telemetry
+            .resolved_payload_archive_dir(&config.oauth_storage.db_path);
+        let archive = Arc::new(PayloadArchive::open(dir)?);
+        info!(
+            dir = %archive.dir().display(),
+            "full request/response payload archiving enabled"
+        );
+        Some(archive)
+    } else {
+        None
+    };
+
     let (tap_tx, tap_rx) = mpsc::channel::<TapEvent>(config.telemetry.tap_channel_capacity);
     let tap_worker = tokio::spawn(run_tap_worker(
         tap_rx,
         Arc::clone(&metrics),
         Arc::clone(&db),
+        payload_archive.clone(),
     ));
 
     let engine = Arc::new(ProxyEngine::new(
@@ -196,12 +219,15 @@ async fn run_server(
         Some(tap_tx),
         Some(token_store),
     )?);
-    let control = Arc::new(ControlPlane::new(
-        config.server.admin_api_key.clone(),
-        Arc::clone(&db),
-        Arc::clone(&engine),
-        Arc::clone(&metrics),
-    ));
+    let control = Arc::new(
+        ControlPlane::new(
+            config.server.admin_api_key.clone(),
+            Arc::clone(&db),
+            Arc::clone(&engine),
+            Arc::clone(&metrics),
+        )
+        .with_payload_archive(payload_archive),
+    );
     let refresher_task = engine.spawn_proactive_oauth_refresher(Duration::from_secs(30));
     let reload_task = spawn_sighup_reloader(Arc::clone(&db), Arc::clone(&engine));
 
@@ -296,12 +322,121 @@ async fn run_server(
     Ok(())
 }
 
+struct PendingPayload {
+    method: String,
+    upstream_path: Option<String>,
+    ingress_protocol: Option<ProtocolFamily>,
+    upstream_protocol: Option<ProtocolFamily>,
+    request_headers: Vec<(String, String)>,
+    request_body: Vec<u8>,
+    upstream_request_body: Option<Vec<u8>>,
+    response_headers: Vec<(String, String)>,
+    response_body: Vec<u8>,
+    client_response_body: Vec<u8>,
+    completed_entry: Option<RequestLogEntry>,
+}
+
+fn persist_payload_record(
+    archive: &PayloadArchive,
+    db: &GatewayDb,
+    metrics: &MetricsStore,
+    entry: &RequestLogEntry,
+    payload: PendingPayload,
+) {
+    let (request_body, request_body_encoding) = encode_body_bytes(&payload.request_body);
+    let request_body_bytes = payload.request_body.len();
+
+    let (upstream_request_body, upstream_request_body_encoding) =
+        match payload.upstream_request_body {
+            Some(bytes) => {
+                let (encoded, enc) = encode_body_bytes(&bytes);
+                (Some(encoded), Some(enc))
+            }
+            None => (None, None),
+        };
+
+    let (
+        response_body,
+        response_body_encoding,
+        response_body_bytes,
+        upstream_response_body,
+        upstream_response_body_encoding,
+    ) = if !payload.client_response_body.is_empty() {
+        let (client_body, client_enc) = encode_body_bytes(&payload.client_response_body);
+        let (up_body, up_enc) = encode_body_bytes(&payload.response_body);
+        (
+            client_body,
+            client_enc,
+            payload.client_response_body.len(),
+            Some(up_body),
+            Some(up_enc),
+        )
+    } else {
+        let (body, enc) = encode_body_bytes(&payload.response_body);
+        (body, enc, payload.response_body.len(), None, None)
+    };
+
+    let record = RequestPayloadRecord {
+        req_id: entry.req_id.clone(),
+        timestamp_secs: entry.timestamp_secs,
+        user_id: entry.user_id,
+        username: entry.username.clone(),
+        upstream: entry.upstream.clone(),
+        upstream_id: entry.upstream_id.clone(),
+        model: entry.model.clone(),
+        method: payload.method,
+        path: entry.path.clone(),
+        upstream_path: payload.upstream_path,
+        ingress_protocol: payload.ingress_protocol,
+        upstream_protocol: payload.upstream_protocol,
+        status: entry.status,
+        is_stream: entry.is_stream.unwrap_or(false),
+        stream_failure: entry.stream_failure.map(|f| f.as_str().to_string()),
+        ttft_ms: entry.ttft_ms,
+        ttft_measured: entry.ttft_measured,
+        duration_ms: entry.duration_ms,
+        total_bytes: entry.total_bytes,
+        input_tokens: entry.input_tokens,
+        output_tokens: entry.output_tokens,
+        total_tokens: entry.total_tokens,
+        cache_read_tokens: entry.cache_read_tokens,
+        cache_write_tokens: entry.cache_write_tokens,
+        request_headers: payload.request_headers,
+        request_body,
+        request_body_encoding,
+        request_body_bytes,
+        response_headers: payload.response_headers,
+        response_body,
+        response_body_encoding,
+        response_body_bytes,
+        upstream_request_body,
+        upstream_request_body_encoding,
+        upstream_response_body,
+        upstream_response_body_encoding,
+    };
+
+    match archive.append(&record) {
+        Ok(loc) => {
+            if let Err(err) = db.upsert_payload_location(&entry.req_id, &loc) {
+                warn!(req_id = %entry.req_id, error = %err, "failed to index archived payload in SQLite");
+            } else {
+                metrics.mark_payload_archived(&entry.req_id);
+            }
+        }
+        Err(err) => {
+            warn!(req_id = %entry.req_id, error = %err, "failed to archive request/response payload");
+        }
+    }
+}
+
 async fn run_tap_worker(
     mut rx: mpsc::Receiver<TapEvent>,
     metrics: Arc<MetricsStore>,
     db: Arc<GatewayDb>,
+    payload_archive: Option<Arc<PayloadArchive>>,
 ) {
     let mut active_usage: HashMap<RequestId, UsageAccumulator> = HashMap::new();
+    let mut active_payloads: HashMap<RequestId, PendingPayload> = HashMap::new();
     let mut cleanup = tokio::time::interval(Duration::from_secs(15));
     cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -313,6 +448,12 @@ async fn run_tap_worker(
             _ = cleanup.tick() => {
                 for req_id in metrics.prune_inactive_requests() {
                     active_usage.remove(&req_id);
+                    if let Some(mut payload) = active_payloads.remove(&req_id)
+                        && let Some(entry) = payload.completed_entry.take()
+                        && let Some(archive) = payload_archive.as_deref()
+                    {
+                        persist_payload_record(archive, &db, &metrics, &entry, payload);
+                    }
                 }
             }
             count = rx.recv_many(&mut events, BATCH_SIZE) => {
@@ -330,9 +471,32 @@ async fn run_tap_worker(
                     upstream,
                     upstream_id,
                     model,
+                    method,
                     path,
+                    upstream_path,
+                    ingress_protocol,
+                    upstream_protocol,
+                    request_headers,
                 } => {
                     active_usage.insert(req_id, UsageAccumulator::new());
+                    if payload_archive.is_some() {
+                        active_payloads.insert(
+                            req_id,
+                            PendingPayload {
+                                method,
+                                upstream_path,
+                                ingress_protocol,
+                                upstream_protocol,
+                                request_headers,
+                                request_body: Vec::new(),
+                                upstream_request_body: None,
+                                response_headers: Vec::new(),
+                                response_body: Vec::new(),
+                                client_response_body: Vec::new(),
+                                completed_entry: None,
+                            },
+                        );
+                    }
                     let username = user_id
                         .and_then(|id| db.get_user_by_id(id).ok().flatten())
                         .map(|user| user.username);
@@ -356,6 +520,21 @@ async fn run_tap_worker(
                         path,
                     );
                 }
+                TapEvent::RequestChunk { req_id, data } => {
+                    if let Some(payload) = active_payloads.get_mut(&req_id) {
+                        payload.request_body.extend_from_slice(&data);
+                    }
+                }
+                TapEvent::UpstreamRequestBody { req_id, data } => {
+                    if let Some(payload) = active_payloads.get_mut(&req_id) {
+                        payload.upstream_request_body = Some(data.to_vec());
+                    }
+                }
+                TapEvent::ResponseHeaders { req_id, headers } => {
+                    if let Some(payload) = active_payloads.get_mut(&req_id) {
+                        payload.response_headers = headers;
+                    }
+                }
                 TapEvent::ResponseFirstByte {
                     req_id,
                     status,
@@ -369,6 +548,14 @@ async fn run_tap_worker(
                     if let Some(acc) = active_usage.get_mut(&req_id) {
                         acc.push_chunk(&data);
                     }
+                    if let Some(payload) = active_payloads.get_mut(&req_id) {
+                        payload.response_body.extend_from_slice(&data);
+                    }
+                }
+                TapEvent::ClientResponseChunk { req_id, data } => {
+                    if let Some(payload) = active_payloads.get_mut(&req_id) {
+                        payload.client_response_body.extend_from_slice(&data);
+                    }
                 }
                 TapEvent::ResponseEnd {
                     req_id,
@@ -379,6 +566,7 @@ async fn run_tap_worker(
                     total_bytes,
                     ttft_ms,
                     duration_ms,
+                    await_client_end,
                 } => {
                     let usage = active_usage
                         .remove(&req_id)
@@ -394,10 +582,21 @@ async fn run_tap_worker(
                         duration_ms,
                         usage.clone(),
                     );
-                    if let Some(entry) = &entry
-                        && let Err(err) = db.insert_request_log(entry)
-                    {
-                        warn!(%req_id, error = %err, "failed to persist request log to SQLite");
+                    if let Some(entry) = &entry {
+                        if let Err(err) = db.insert_request_log(entry) {
+                            warn!(%req_id, error = %err, "failed to persist request log to SQLite");
+                        }
+                        if let Some(archive) = payload_archive.as_deref() {
+                            if await_client_end {
+                                if let Some(payload) = active_payloads.get_mut(&req_id) {
+                                    payload.completed_entry = Some(entry.clone());
+                                }
+                            } else if let Some(payload) = active_payloads.remove(&req_id) {
+                                persist_payload_record(archive, &db, &metrics, entry, payload);
+                            }
+                        }
+                    } else {
+                        active_payloads.remove(&req_id);
                     }
                     info!(
                         %req_id,
@@ -417,6 +616,21 @@ async fn run_tap_worker(
                         "proxy request ended"
                     );
                 }
+                TapEvent::ClientResponseEnd { req_id } => {
+                    if let Some(mut payload) = active_payloads.remove(&req_id)
+                        && let Some(entry) = payload.completed_entry.take()
+                        && let Some(archive) = payload_archive.as_deref()
+                    {
+                        persist_payload_record(archive, &db, &metrics, &entry, payload);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(archive) = payload_archive.as_deref() {
+        for (_, mut payload) in active_payloads {
+            if let Some(entry) = payload.completed_entry.take() {
+                persist_payload_record(archive, &db, &metrics, &entry, payload);
             }
         }
     }

@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
+use crate::config::ProtocolFamily;
+
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Monotonic lightweight request identifier (avoids UUID allocation on hot path).
@@ -67,7 +69,24 @@ pub enum TapEvent {
         upstream: String,
         upstream_id: String,
         model: Option<String>,
+        method: String,
         path: String,
+        upstream_path: Option<String>,
+        ingress_protocol: Option<ProtocolFamily>,
+        upstream_protocol: Option<ProtocolFamily>,
+        request_headers: Vec<(String, String)>,
+    },
+    RequestChunk {
+        req_id: RequestId,
+        data: Bytes,
+    },
+    UpstreamRequestBody {
+        req_id: RequestId,
+        data: Bytes,
+    },
+    ResponseHeaders {
+        req_id: RequestId,
+        headers: Vec<(String, String)>,
     },
     ResponseFirstByte {
         req_id: RequestId,
@@ -76,6 +95,10 @@ pub enum TapEvent {
         ttft_ms: Option<u64>,
     },
     ResponseChunk {
+        req_id: RequestId,
+        data: Bytes,
+    },
+    ClientResponseChunk {
         req_id: RequestId,
         data: Bytes,
     },
@@ -89,5 +112,11 @@ pub enum TapEvent {
         total_bytes: u64,
         ttft_ms: Option<u64>,
         duration_ms: u64,
+        /// True when a translated SSE stream is still draining `ClientResponseChunk`s
+        /// and will emit `ClientResponseEnd` once finished.
+        await_client_end: bool,
+    },
+    ClientResponseEnd {
+        req_id: RequestId,
     },
 }

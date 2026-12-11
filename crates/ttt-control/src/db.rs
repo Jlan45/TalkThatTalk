@@ -17,12 +17,14 @@ use ttt_core::{
 };
 
 use crate::metrics::{MetricsStore, RequestLogEntry};
+use crate::payload_archive::PayloadLocation;
 
 const REQUEST_LOGS_NEWEST_FIRST: &str =
     "SELECT req_id, user_id, timestamp_secs, upstream, model, path, status, ttft_ms,
             duration_ms, total_bytes, input_tokens, output_tokens, total_tokens,
             cache_read_tokens, cache_write_tokens, COALESCE(log.username, users.username),
-            is_stream, ttft_measured, stream_failure, upstream_id
+            is_stream, ttft_measured, stream_failure, upstream_id,
+            EXISTS(SELECT 1 FROM request_payload_index AS p WHERE p.req_id = log.req_id)
      FROM request_logs AS log
      LEFT JOIN users ON users.id = log.user_id
      ORDER BY log.id DESC
@@ -583,7 +585,8 @@ impl GatewayDb {
                 "SELECT req_id, user_id, timestamp_secs, upstream, model, path, status, ttft_ms,
                         duration_ms, total_bytes, input_tokens, output_tokens, total_tokens,
                         cache_read_tokens, cache_write_tokens, COALESCE(log.username, users.username),
-                        is_stream, ttft_measured, stream_failure, upstream_id
+                        is_stream, ttft_measured, stream_failure, upstream_id,
+                        0
                  FROM request_logs AS log
                  LEFT JOIN users ON users.id = log.user_id
                  WHERE log.user_id = ?1
@@ -601,6 +604,142 @@ impl GatewayDb {
             out.push(row.map_err(db_err)?);
         }
         Ok(out)
+    }
+
+    pub fn upsert_payload_location(
+        &self,
+        req_id: &str,
+        loc: &PayloadLocation,
+    ) -> Result<(), GatewayError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| GatewayError::Internal("db mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO request_payload_index
+               (req_id, file_name, byte_offset, byte_len, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                req_id,
+                loc.file_name,
+                loc.byte_offset as i64,
+                loc.byte_len as i64,
+                now_secs() as i64,
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn get_payload_location(&self, req_id: &str) -> Result<Option<PayloadLocation>, GatewayError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| GatewayError::Internal("db mutex poisoned".into()))?;
+        conn.query_row(
+            "SELECT file_name, byte_offset, byte_len FROM request_payload_index WHERE req_id = ?1",
+            params![req_id],
+            |row| {
+                Ok(PayloadLocation {
+                    file_name: row.get(0)?,
+                    byte_offset: row.get::<_, i64>(1)?.max(0) as u64,
+                    byte_len: row.get::<_, i64>(2)?.max(0) as u64,
+                })
+            },
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// Paginated admin query across all persisted request logs.
+    pub fn list_request_logs_admin(
+        &self,
+        limit: usize,
+        offset: usize,
+        query: Option<&str>,
+        status_filter: Option<&str>,
+    ) -> Result<(Vec<RequestLogEntry>, usize), GatewayError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| GatewayError::Internal("db mutex poisoned".into()))?;
+        let trimmed = query.map(str::trim).filter(|q| !q.is_empty());
+        let like = trimmed.map(|q| format!("%{}%", q.to_lowercase()));
+        let status_clause = match status_filter {
+            Some("ok") => " AND (log.status >= 200 AND log.status < 400 AND log.stream_failure IS NULL)",
+            Some("err") => " AND (log.status < 200 OR log.status >= 400 OR log.stream_failure IS NOT NULL)",
+            _ => "",
+        };
+        let search_clause = if like.is_some() {
+            " AND (
+                LOWER(log.req_id) LIKE ?1
+                OR LOWER(COALESCE(log.username, users.username, '')) LIKE ?1
+                OR LOWER(log.upstream) LIKE ?1
+                OR LOWER(COALESCE(log.model, '')) LIKE ?1
+                OR LOWER(log.path) LIKE ?1
+                OR ('#' || COALESCE(CAST(log.user_id AS TEXT), '')) LIKE ?1
+            )"
+        } else {
+            ""
+        };
+
+        let count_sql = format!(
+            "SELECT COUNT(*)
+             FROM request_logs AS log
+             LEFT JOIN users ON users.id = log.user_id
+             WHERE 1=1{status_clause}{search_clause}"
+        );
+        let total: i64 = if let Some(ref pattern) = like {
+            conn.query_row(&count_sql, params![pattern], |row| row.get(0))
+                .map_err(db_err)?
+        } else {
+            conn.query_row(&count_sql, [], |row| row.get(0))
+                .map_err(db_err)?
+        };
+
+        let select_sql = if like.is_some() {
+            format!(
+                "SELECT log.req_id, log.user_id, log.timestamp_secs, log.upstream, log.model, log.path,
+                        log.status, log.ttft_ms, log.duration_ms, log.total_bytes, log.input_tokens,
+                        log.output_tokens, log.total_tokens, log.cache_read_tokens, log.cache_write_tokens,
+                        COALESCE(log.username, users.username), log.is_stream, log.ttft_measured,
+                        log.stream_failure, log.upstream_id,
+                        EXISTS(SELECT 1 FROM request_payload_index AS p WHERE p.req_id = log.req_id)
+                 FROM request_logs AS log
+                 LEFT JOIN users ON users.id = log.user_id
+                 WHERE 1=1{status_clause}{search_clause}
+                 ORDER BY log.id DESC
+                 LIMIT ?2 OFFSET ?3"
+            )
+        } else {
+            format!(
+                "SELECT log.req_id, log.user_id, log.timestamp_secs, log.upstream, log.model, log.path,
+                        log.status, log.ttft_ms, log.duration_ms, log.total_bytes, log.input_tokens,
+                        log.output_tokens, log.total_tokens, log.cache_read_tokens, log.cache_write_tokens,
+                        COALESCE(log.username, users.username), log.is_stream, log.ttft_measured,
+                        log.stream_failure, log.upstream_id,
+                        EXISTS(SELECT 1 FROM request_payload_index AS p WHERE p.req_id = log.req_id)
+                 FROM request_logs AS log
+                 LEFT JOIN users ON users.id = log.user_id
+                 WHERE 1=1{status_clause}
+                 ORDER BY log.id DESC
+                 LIMIT ?1 OFFSET ?2"
+            )
+        };
+        let mut stmt = conn.prepare(&select_sql).map_err(db_err)?;
+        let rows = if let Some(ref pattern) = like {
+            stmt.query_map(params![pattern, limit as i64, offset as i64], read_request_log)
+                .map_err(db_err)?
+        } else {
+            stmt.query_map(params![limit as i64, offset as i64], read_request_log)
+                .map_err(db_err)?
+        };
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok((out, total.max(0) as usize))
     }
 
     // =========================================================================
@@ -1172,6 +1311,14 @@ fn init_schema(conn: &Connection, master_key: &[u8; 32]) -> Result<(), GatewayEr
              upstream_id TEXT NOT NULL PRIMARY KEY,
              payload_json TEXT NOT NULL,
              fetched_at INTEGER NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS request_payload_index (
+             req_id TEXT NOT NULL PRIMARY KEY,
+             file_name TEXT NOT NULL,
+             byte_offset INTEGER NOT NULL,
+             byte_len INTEGER NOT NULL,
+             created_at INTEGER NOT NULL
          );",
     )
     .map_err(db_err)?;
@@ -1370,6 +1517,7 @@ fn read_request_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLogEntry
             .get::<_, Option<String>>(18)?
             .as_deref()
             .and_then(StreamFailure::from_stored),
+        has_payload: row.get::<_, i64>(20)? != 0,
     })
 }
 
@@ -1724,6 +1872,7 @@ mod tests {
             total_tokens: 10_200,
             cache_read_tokens: 8_000,
             cache_write_tokens: 500,
+            has_payload: false,
         })
         .unwrap();
         let logs = db.load_recent_logs_for_user(7, 10).unwrap();
@@ -1771,5 +1920,62 @@ mod tests {
         assert_eq!(logs[0].is_stream, None);
         assert_eq!(logs[0].stream_failure, None);
         assert!(!logs[0].ttft_measured);
+    }
+
+    #[test]
+    fn indexes_payload_locations_and_queries_admin_logs_with_pagination() {
+        let db = GatewayDb::open_in_memory([12u8; 32]).unwrap();
+        let entry1 = RequestLogEntry {
+            req_id: "req-101".into(),
+            user_id: Some(1),
+            username: Some("alice".into()),
+            timestamp_secs: 1_700_000_001,
+            upstream: "openai".into(),
+            upstream_id: Some("up_1".into()),
+            model: Some("gpt-4o".into()),
+            path: "/v1/chat/completions".into(),
+            status: 200,
+            is_stream: Some(false),
+            stream_failure: None,
+            ttft_ms: 80,
+            ttft_measured: true,
+            duration_ms: 200,
+            total_bytes: 120,
+            input_tokens: 10,
+            output_tokens: 20,
+            total_tokens: 30,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            has_payload: false,
+        };
+        let mut entry2 = entry1.clone();
+        entry2.req_id = "req-102".into();
+        entry2.status = 500;
+        entry2.model = Some("claude-sonnet".into());
+        db.insert_request_log(&entry1).unwrap();
+        db.insert_request_log(&entry2).unwrap();
+
+        let loc = PayloadLocation {
+            file_name: "2023-11-14.jsonl".into(),
+            byte_offset: 512,
+            byte_len: 256,
+        };
+        db.upsert_payload_location("req-102", &loc).unwrap();
+        assert_eq!(db.get_payload_location("req-102").unwrap(), Some(loc));
+        assert_eq!(db.get_payload_location("req-101").unwrap(), None);
+
+        let (all, total) = db.list_request_logs_admin(10, 0, None, None).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(all[0].req_id, "req-102");
+        assert!(all[0].has_payload);
+        assert_eq!(all[1].req_id, "req-101");
+        assert!(!all[1].has_payload);
+
+        let (errs, err_total) = db
+            .list_request_logs_admin(10, 0, Some("claude"), Some("err"))
+            .unwrap();
+        assert_eq!(err_total, 1);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].req_id, "req-102");
     }
 }

@@ -1,5 +1,6 @@
 import type {
   ActiveRequestsSnapshot,
+  AdminLogsPageResponse,
   AntigravityOAuthDefaults,
   AuthUser,
   ClientKeysResponse,
@@ -10,6 +11,7 @@ import type {
   ProxyImportResult,
   ProxyView,
   ProtocolFamily,
+  RequestPayloadRecord,
   UpsertClientKeyPayload,
   UpstreamView,
   UpgradeStatus,
@@ -322,4 +324,19 @@ export const gatewayApi = {
       method: "DELETE",
       body: JSON.stringify({ key }),
     }),
+
+  listAdminLogs: (
+    opts: { limit?: number; offset?: number; q?: string; status?: string },
+    signal?: AbortSignal
+  ) => {
+    const params = new URLSearchParams();
+    if (opts.limit != null) params.set("limit", String(opts.limit));
+    if (opts.offset != null) params.set("offset", String(opts.offset));
+    if (opts.q?.trim()) params.set("q", opts.q.trim());
+    if (opts.status && opts.status !== "all") params.set("status", opts.status);
+    return request<AdminLogsPageResponse>(`/logs?${params}`, { signal });
+  },
+
+  getLogPayload: (reqId: string, signal?: AbortSignal) =>
+    request<RequestPayloadRecord>(`/logs/${encodeURIComponent(reqId)}/payload`, { signal }),
 };

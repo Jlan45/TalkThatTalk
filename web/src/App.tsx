@@ -256,7 +256,7 @@ export function App() {
               path="/users"
               element={isAdmin ? <UsersPage currentUser={currentUser} /> : <Navigate to="/" replace />}
             />
-            <Route path="/logs" element={<LogsPage />} />
+            <Route path="/logs" element={<LogsPage isAdmin={isAdmin} />} />
             <Route path="/playground" element={<PlaygroundPage />} />
           </Routes>
         </main>

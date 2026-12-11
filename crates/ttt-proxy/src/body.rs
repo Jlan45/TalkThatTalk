@@ -30,6 +30,7 @@ pin_project! {
         inner: ProxyBody,
         timing: Option<UploadTiming>,
         complete: bool,
+        request_tap: Option<(RequestId, mpsc::Sender<TapEvent>)>,
     }
 
     impl PinnedDrop for UpstreamBody {
@@ -44,15 +45,24 @@ pin_project! {
 }
 
 impl UpstreamBody {
-    pub(crate) fn new(inner: ProxyBody, timing: Option<UploadTiming>) -> Self {
+    pub(crate) fn new(
+        inner: ProxyBody,
+        timing: Option<UploadTiming>,
+        request_tap: Option<(RequestId, mpsc::Sender<TapEvent>)>,
+    ) -> Self {
         let complete = timing.is_some() && inner.is_end_stream();
-        Self { inner, timing, complete }
+        Self {
+            inner,
+            timing,
+            complete,
+            request_tap,
+        }
     }
 }
 
 impl From<ProxyBody> for UpstreamBody {
     fn from(inner: ProxyBody) -> Self {
-        Self::new(inner, None)
+        Self::new(inner, None, None)
     }
 }
 
@@ -67,6 +77,16 @@ impl Body for UpstreamBody {
         let this = self.project();
         let mut inner = this.inner;
         let result = inner.as_mut().poll_frame(cx);
+        if let Poll::Ready(Some(Ok(ref frame))) = result
+            && let Some(data) = frame.data_ref()
+            && !data.is_empty()
+            && let Some((req_id, tx)) = this.request_tap.as_ref()
+        {
+            let _ = tx.try_send(TapEvent::RequestChunk {
+                req_id: *req_id,
+                data: data.clone(),
+            });
+        }
         if this.timing.is_some() {
             match &result {
                 Poll::Ready(None) => *this.complete = true,
@@ -124,6 +144,7 @@ struct TapState {
     ttft_ms: Option<u64>,
     total_bytes: u64,
     finished: bool,
+    await_client_end: bool,
     tap_tx: Option<mpsc::Sender<TapEvent>>,
     native_sse: Option<Box<NativeSse>>,
 }
@@ -179,6 +200,7 @@ impl TapState {
                 total_bytes: self.total_bytes,
                 ttft_ms: self.ttft_ms,
                 duration_ms: self.started_at.elapsed().as_millis() as u64,
+                await_client_end: self.await_client_end,
             });
         }
     }
@@ -196,6 +218,7 @@ impl<B: Body> TapBody<B> {
         upload_timing: Option<UploadTiming>,
         tap_tx: Option<mpsc::Sender<TapEvent>>,
         native_sse: Option<NativeSse>,
+        await_client_end: bool,
     ) -> Self {
         Self {
             inner,
@@ -209,6 +232,7 @@ impl<B: Body> TapBody<B> {
                 ttft_ms: None,
                 total_bytes: 0,
                 finished: false,
+                await_client_end,
                 tap_tx,
                 native_sse: native_sse.map(Box::new),
             },
@@ -289,6 +313,14 @@ impl SegmentedBody {
     pub fn exact_len(&self) -> u64 {
         self.total_len
     }
+
+    pub fn to_bytes(&self) -> Bytes {
+        let mut buf = Vec::with_capacity(self.total_len as usize);
+        for seg in &self.segments {
+            buf.extend_from_slice(seg);
+        }
+        Bytes::from(buf)
+    }
 }
 
 impl Body for SegmentedBody {
@@ -324,6 +356,90 @@ impl Body for SegmentedBody {
 }
 
 pin_project! {
+    /// Wraps a translated SSE stream to tap client-facing output chunks and signal completion.
+    pub struct TranslatedTapBody {
+        #[pin]
+        inner: TranslatedStreamBody<TapBody<Incoming>>,
+        heartbeat: Option<Pin<Box<tokio::time::Sleep>>>,
+        req_id: RequestId,
+        tap_tx: Option<mpsc::Sender<TapEvent>>,
+    }
+
+    impl PinnedDrop for TranslatedTapBody {
+        fn drop(this: Pin<&mut Self>) {
+            let this = this.project();
+            if let Some(tx) = this.tap_tx.take() {
+                let _ = tx.try_send(TapEvent::ClientResponseEnd {
+                    req_id: *this.req_id,
+                });
+            }
+        }
+    }
+}
+
+impl Body for TranslatedTapBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        let result = this.inner.poll_frame(cx);
+        if let Some(timer) = this.heartbeat {
+            if result.is_ready() {
+                timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + ANTHROPIC_PING_INTERVAL);
+            } else if timer.as_mut().poll(cx).is_ready() {
+                timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + ANTHROPIC_PING_INTERVAL);
+                let ping = Bytes::from_static(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
+                if let Some(tx) = this.tap_tx.as_ref() {
+                    let _ = tx.try_send(TapEvent::ClientResponseChunk {
+                        req_id: *this.req_id,
+                        data: ping.clone(),
+                    });
+                }
+                return Poll::Ready(Some(Ok(Frame::data(ping))));
+            }
+        }
+        match &result {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref()
+                    && !data.is_empty()
+                    && let Some(tx) = this.tap_tx.as_ref()
+                {
+                    let _ = tx.try_send(TapEvent::ClientResponseChunk {
+                        req_id: *this.req_id,
+                        data: data.clone(),
+                    });
+                }
+            }
+            Poll::Ready(None) | Poll::Ready(Some(Err(_))) => {
+                if let Some(tx) = this.tap_tx.take() {
+                    let _ = tx.try_send(TapEvent::ClientResponseEnd {
+                        req_id: *this.req_id,
+                    });
+                }
+            }
+            Poll::Pending => {}
+        }
+        result
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+pin_project! {
     /// Unified zero-heap-allocation body enum used across both upstream requests
     /// and downstream responses.
     #[project = ProxyBodyProj]
@@ -332,11 +448,7 @@ pin_project! {
         Full { #[pin] inner: Full<Bytes> },
         Incoming { #[pin] inner: Incoming },
         Tap { #[pin] inner: TapBody<Incoming> },
-        Translated {
-            #[pin]
-            inner: TranslatedStreamBody<TapBody<Incoming>>,
-            heartbeat: Option<Pin<Box<tokio::time::Sleep>>>,
-        },
+        Translated { #[pin] inner: TranslatedTapBody },
         Segmented { #[pin] inner: SegmentedBody },
     }
 }
@@ -381,6 +493,7 @@ impl ProxyBody {
                 upload_timing,
                 tap_tx,
                 native_sse,
+                false,
             ),
         }
     }
@@ -405,13 +518,18 @@ impl ProxyBody {
             true,
             started_at,
             upload_timing,
-            tap_tx,
+            tap_tx.clone(),
             None,
+            true,
         );
         Self::Translated {
-            inner: TranslatedStreamBody::new(tapped, translator),
-            heartbeat: send_anthropic_pings
-                .then(|| Box::pin(tokio::time::sleep(ANTHROPIC_PING_INTERVAL))),
+            inner: TranslatedTapBody {
+                inner: TranslatedStreamBody::new(tapped, translator),
+                heartbeat: send_anthropic_pings
+                    .then(|| Box::pin(tokio::time::sleep(ANTHROPIC_PING_INTERVAL))),
+                req_id,
+                tap_tx,
+            },
         }
     }
 
@@ -433,24 +551,7 @@ impl Body for ProxyBody {
             ProxyBodyProj::Full { inner } => inner.poll_frame(cx).map_err(|never| match never {}),
             ProxyBodyProj::Incoming { inner } => inner.poll_frame(cx),
             ProxyBodyProj::Tap { inner } => inner.poll_frame(cx),
-            ProxyBodyProj::Translated { inner, heartbeat } => {
-                let result = inner.poll_frame(cx);
-                if let Some(timer) = heartbeat {
-                    if result.is_ready() {
-                        timer
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + ANTHROPIC_PING_INTERVAL);
-                    } else if timer.as_mut().poll(cx).is_ready() {
-                        timer
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + ANTHROPIC_PING_INTERVAL);
-                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(
-                            b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
-                        )))));
-                    }
-                }
-                result
-            }
+            ProxyBodyProj::Translated { inner } => inner.poll_frame(cx),
             ProxyBodyProj::Segmented { inner } => inner.poll_frame(cx),
         }
     }
@@ -461,7 +562,7 @@ impl Body for ProxyBody {
             Self::Full { inner } => inner.is_end_stream(),
             Self::Incoming { inner } => inner.is_end_stream(),
             Self::Tap { inner } => inner.is_end_stream(),
-            Self::Translated { inner, .. } => inner.is_end_stream(),
+            Self::Translated { inner } => inner.is_end_stream(),
             Self::Segmented { inner } => inner.is_end_stream(),
         }
     }
@@ -472,7 +573,7 @@ impl Body for ProxyBody {
             Self::Full { inner } => inner.size_hint(),
             Self::Incoming { inner } => inner.size_hint(),
             Self::Tap { inner } => inner.size_hint(),
-            Self::Translated { inner, .. } => inner.size_hint(),
+            Self::Translated { inner } => inner.size_hint(),
             Self::Segmented { inner } => inner.size_hint(),
         }
     }

@@ -18,6 +18,10 @@ http2_adaptive_window = true
 
 [telemetry]
 tap_channel_capacity = 4096
+# Retain full model request & response payloads as daily JSONL files (default: true).
+archive_payloads = true
+# Directory for daily JSONL payload archive files (defaults to "<db_dir>/payloads").
+# payload_archive_dir = "data/payloads"
 
 [storage]
 # Embedded SQLite database (WAL mode) for encrypted upstreams, client keys & request logs.

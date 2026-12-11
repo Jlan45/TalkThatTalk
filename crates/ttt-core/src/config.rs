@@ -226,12 +226,38 @@ pub struct TelemetryConfig {
     /// Bounded channel capacity for zero-copy side-channel tap events.
     #[serde(default = "default_tap_capacity")]
     pub tap_channel_capacity: usize,
+
+    /// Retain full model request & response payloads on disk as daily JSONL archives.
+    #[serde(default = "default_true")]
+    pub archive_payloads: bool,
+
+    /// Directory for daily JSONL payload archive files (defaults to `<db_dir>/payloads`).
+    #[serde(default)]
+    pub payload_archive_dir: Option<String>,
+}
+
+impl TelemetryConfig {
+    /// Resolve the effective payload archive directory, defaulting to `<db_dir>/payloads`.
+    pub fn resolved_payload_archive_dir(&self, db_path: &str) -> std::path::PathBuf {
+        if let Some(dir) = self.payload_archive_dir.as_deref().map(str::trim)
+            && !dir.is_empty()
+        {
+            return std::path::PathBuf::from(dir);
+        }
+        let parent = Path::new(db_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("data"));
+        parent.join("payloads")
+    }
 }
 
 impl Default for TelemetryConfig {
     fn default() -> Self {
         Self {
             tap_channel_capacity: default_tap_capacity(),
+            archive_payloads: true,
+            payload_archive_dir: None,
         }
     }
 }

@@ -36,6 +36,7 @@ pub struct RequestLogEntry {
     pub total_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    pub has_payload: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -373,6 +374,7 @@ impl MetricsStore {
                 total_tokens: usage.total_tokens,
                 cache_read_tokens: usage.cache_read_tokens,
                 cache_write_tokens: usage.cache_write_tokens,
+                has_payload: false,
             };
 
             g.totals.record(&entry);
@@ -383,6 +385,14 @@ impl MetricsStore {
             return Some(entry);
         }
         None
+    }
+
+    pub fn mark_payload_archived(&self, req_id: &str) {
+        if let Ok(mut g) = self.inner.lock()
+            && let Some(entry) = g.recent.iter_mut().find(|entry| entry.req_id == req_id)
+        {
+            entry.has_payload = true;
+        }
     }
 
     pub fn uptime_secs(&self) -> u64 {

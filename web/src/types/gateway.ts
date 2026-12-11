@@ -288,6 +288,55 @@ export interface RequestLogEntry {
   total_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  has_payload?: boolean;
+}
+
+export type BodyEncoding = "utf8" | "base64";
+
+export interface RequestPayloadRecord {
+  req_id: string;
+  timestamp_secs: number;
+  user_id?: number;
+  username?: string;
+  upstream: string;
+  upstream_id?: string;
+  model?: string;
+  method: string;
+  path: string;
+  upstream_path?: string;
+  ingress_protocol?: ProtocolFamily;
+  upstream_protocol?: ProtocolFamily;
+  status: number;
+  is_stream: boolean;
+  stream_failure?: string;
+  ttft_ms: number;
+  ttft_measured: boolean;
+  duration_ms: number;
+  total_bytes: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  request_headers: [string, string][];
+  request_body: string;
+  request_body_encoding: BodyEncoding;
+  request_body_bytes: number;
+  response_headers: [string, string][];
+  response_body: string;
+  response_body_encoding: BodyEncoding;
+  response_body_bytes: number;
+  upstream_request_body?: string;
+  upstream_request_body_encoding?: BodyEncoding;
+  upstream_response_body?: string;
+  upstream_response_body_encoding?: BodyEncoding;
+}
+
+export interface AdminLogsPageResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  logs: RequestLogEntry[];
 }
 
 export interface GatewayStatsSnapshot {

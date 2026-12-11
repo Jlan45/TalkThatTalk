@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { gatewayApi } from "../api/client";
 import { IconRefresh } from "../components/Icons";
+import { PayloadModal } from "../components/PayloadModal";
 import { RequestStatus } from "../components/RequestStatus";
 import { formatCacheHitRate } from "../format";
 import type { ActiveRequest, ActiveRequestsSnapshot, RequestLogEntry } from "../types/gateway";
+
+const ADMIN_PAGE_SIZE = 50;
 
 function formatTime(ts: number): string {
   return new Date(ts * 1000).toLocaleTimeString();
@@ -124,38 +127,62 @@ function ActiveRequests({ query, refresh }: { query: string; refresh: number }) 
   );
 }
 
-export function LogsPage() {
+export function LogsPage({ isAdmin }: { isAdmin: boolean }) {
   const [logs, setLogs] = useState<RequestLogEntry[]>([]);
+  const [totalLogs, setTotalLogs] = useState<number>(0);
+  const [page, setPage] = useState(0);
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [error, setError] = useState<string | null>(null);
   const [activeRefresh, setActiveRefresh] = useState(0);
+  const [selectedReqId, setSelectedReqId] = useState<string | null>(null);
   const normalizedQuery = query.trim().toLowerCase();
 
-  const load = async () => {
+  useEffect(() => {
+    setPage(0);
+  }, [normalizedQuery, statusFilter, isAdmin]);
+
+  const load = useCallback(async () => {
     try {
-      const snap = await gatewayApi.getStats();
-      setLogs(snap.recent_requests);
+      if (isAdmin) {
+        const res = await gatewayApi.listAdminLogs({
+          limit: ADMIN_PAGE_SIZE,
+          offset: page * ADMIN_PAGE_SIZE,
+          q: normalizedQuery,
+          status: statusFilter,
+        });
+        setLogs(res.logs);
+        setTotalLogs(res.total);
+      } else {
+        const snap = await gatewayApi.getStats();
+        setLogs(snap.recent_requests);
+        setTotalLogs(snap.recent_requests.length);
+      }
       setError(null);
     } catch (e) {
       setError((e as Error).message);
     }
-  };
+  }, [isAdmin, page, normalizedQuery, statusFilter]);
 
   useEffect(() => {
     void load();
-    const timer = setInterval(() => void load(), 3000);
+    const timer = setInterval(() => {
+      if (page === 0) void load();
+    }, 3000);
     return () => clearInterval(timer);
-  }, []);
+  }, [load, page]);
 
   const filtered = useMemo(() => {
+    if (isAdmin) return logs;
     return logs.filter((row) => {
       const success = row.status >= 200 && row.status < 400 && !row.stream_failure;
       if (statusFilter === "ok" && !success) return false;
       if (statusFilter === "err" && success) return false;
       return matchesQuery(row, normalizedQuery);
     });
-  }, [logs, normalizedQuery, statusFilter]);
+  }, [isAdmin, logs, normalizedQuery, statusFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(totalLogs / ADMIN_PAGE_SIZE));
 
   return (
     <div>
@@ -196,7 +223,7 @@ export function LogsPage() {
           <option value="err">错误 (4xx/5xx)</option>
         </select>
         <span className="muted" style={{ marginLeft: "auto" }}>
-          最近 {filtered.length} 条
+          {isAdmin ? `共 ${totalLogs} 条` : `最近 ${filtered.length} 条`}
         </span>
       </div>
 
@@ -217,6 +244,7 @@ export function LogsPage() {
                 <th>总耗时</th>
                 <th>Tokens (入/出/总)</th>
                 <th>缓存命中</th>
+                {isAdmin && <th>报文</th>}
               </tr>
             </thead>
             <tbody>
@@ -263,12 +291,27 @@ export function LogsPage() {
                         <span className="muted">—</span>
                       )}
                     </td>
+                    {isAdmin && (
+                      <td>
+                        {row.has_payload ? (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => setSelectedReqId(row.req_id)}
+                          >
+                            查看
+                          </button>
+                        ) : (
+                          <span className="muted">—</span>
+                        )}
+                      </td>
+                    )}
                   </tr>
                 );
               })}
               {filtered.length === 0 && (
                 <tr>
-                  <td colSpan={12} className="muted" style={{ textAlign: "center", padding: 32 }}>
+                  <td colSpan={isAdmin ? 13 : 12} className="muted" style={{ textAlign: "center", padding: 32 }}>
                     暂无匹配的调用日志
                   </td>
                 </tr>
@@ -276,7 +319,43 @@ export function LogsPage() {
             </tbody>
           </table>
         </div>
+        {isAdmin && totalPages > 1 && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "flex-end",
+              gap: 8,
+              padding: "10px 16px",
+              borderTop: "1px solid var(--border)",
+            }}
+          >
+            <span className="muted tabular" style={{ marginRight: "auto", fontSize: 13 }}>
+              第 {page + 1} / {totalPages} 页
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={page === 0}
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+            >
+              上一页
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={page + 1 >= totalPages}
+              onClick={() => setPage((p) => p + 1)}
+            >
+              下一页
+            </button>
+          </div>
+        )}
       </div>
+
+      {isAdmin && selectedReqId && (
+        <PayloadModal reqId={selectedReqId} onClose={() => setSelectedReqId(null)} />
+      )}
     </div>
   );
 }

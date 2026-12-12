@@ -6,6 +6,7 @@
 listen_addr = "0.0.0.0:8080"
 tcp_nodelay = true
 graceful_shutdown_secs = 30
+# Requests requiring inspection return HTTP 413 above this limit, including chunked bodies.
 max_inspect_body_bytes = 4194304
 # Optional admin API key protecting /api/v1/* management endpoints:
 # admin_api_key = "replace-with-strong-secret"
@@ -14,20 +15,30 @@ max_inspect_body_bytes = 4194304
 idle_timeout_secs = 90
 max_idle_per_host = 64
 connect_timeout_ms = 5000
+# Positive seconds. Header deadline includes connect/upload. Body timeout resets per frame.
+response_header_timeout_secs = 120
+response_idle_timeout_secs = 120
 http2_adaptive_window = true
 
 [telemetry]
+# Positive event capacity. Saturation applies backpressure to readers.
 tap_channel_capacity = 4096
-# Retain full model request & response payloads as daily JSONL files (default: true).
+# Plaintext daily JSONL may contain prompts, answers, tool arguments and images.
+# Disabling this setting leaves existing archives intact and stops automatic cleanup.
 archive_payloads = true
-# Directory for daily JSONL payload archive files (defaults to "<db_dir>/payloads").
+# Combined client/upstream body bytes per request. Oversized archives are skipped.
+max_archive_body_bytes = 16777216
+# 0 keeps archives indefinitely. A positive value keeps N UTC days including today.
+# Cleanup removes older indexed daily files and their index entries, not request logs.
+archive_retention_days = 0
+# Use a separate directory per instance for daily JSONL payload archive files (defaults to "<db_dir>/payloads").
 # payload_archive_dir = "data/payloads"
 
 [storage]
 # Embedded SQLite database (WAL mode) for encrypted upstreams, client keys & request logs.
 db_path = "data/talkthattalk.db"
-# AES-256-GCM encrypted OAuth token store.
-store_path = "data/oauth-tokens.enc"
+# The server and auth CLI encrypt OAuth tokens in SQLite. store_path is only
+# used by the standalone file store library, not by the server or CLI.
 # Base64-encoded 32-byte master key env var (auto-generates a 0600 local key if unset).
 master_key_env = "TTT_MASTER_KEY"
 

@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use http::{header, Method, Request, Response, StatusCode};
+use http::{Method, Request, Response, StatusCode, header};
 use hyper::body::Incoming;
 use ttt_proxy::ProxyBody;
 

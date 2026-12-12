@@ -73,9 +73,9 @@ pub struct ParsedEndpoint {
 
 impl ParsedEndpoint {
     pub fn parse(base_url: &str) -> Result<Self, GatewayError> {
-        let uri: Uri = base_url.parse().map_err(|e| {
-            GatewayError::Config(format!("invalid base_url '{base_url}': {e}"))
-        })?;
+        let uri: Uri = base_url
+            .parse()
+            .map_err(|e| GatewayError::Config(format!("invalid base_url '{base_url}': {e}")))?;
         let base_scheme = uri
             .scheme()
             .cloned()
@@ -121,7 +121,8 @@ impl ParsedEndpoint {
             && matches!(
                 incoming_path_and_query.split('?').next(),
                 Some("/v1internal:generateContent" | "/v1internal:streamGenerateContent")
-            ) {
+            )
+        {
             format!("{prefix}{incoming_path_and_query}")
         } else if is_concrete_action_path(&self.base_path_prefix) {
             if let Some((_, query)) = incoming_path_and_query.split_once('?') {
@@ -287,8 +288,7 @@ impl UpstreamNode {
             })?),
             None => None,
         };
-        let effective_cache_mode =
-            resolve_effective_cache_mode(cfg, &endpoints, is_codex_oauth);
+        let effective_cache_mode = resolve_effective_cache_mode(cfg, &endpoints, is_codex_oauth);
 
         Ok(Self {
             name: cfg.name.clone(),
@@ -345,7 +345,10 @@ impl UpstreamNode {
     /// Resolve the outbound session header name for `target_proto`, using explicit
     /// `session_header_out` first, then the resolved built-in provider `PromptCacheMode`.
     #[inline]
-    pub fn resolve_outbound_session_header(&self, target_proto: ProtocolFamily) -> Option<HeaderName> {
+    pub fn resolve_outbound_session_header(
+        &self,
+        target_proto: ProtocolFamily,
+    ) -> Option<HeaderName> {
         if let Some(ref hn) = self.session_header_out {
             return Some(hn.clone());
         }
@@ -378,7 +381,9 @@ impl UpstreamNode {
             || self.endpoints.contains_key(&ProtocolFamily::Antigravity)
             || (self.effective_cache_mode == PromptCacheMode::OpenAi
                 && (self.default_protocol == ProtocolFamily::OpenAiResponses
-                    || self.endpoints.contains_key(&ProtocolFamily::OpenAiResponses)))
+                    || self
+                        .endpoints
+                        .contains_key(&ProtocolFamily::OpenAiResponses)))
     }
 
     /// Resolve the best endpoint for an incoming protocol:
@@ -764,6 +769,22 @@ impl Router {
     }
 
     #[inline]
+    pub fn can_stream_chat(&self) -> bool {
+        let table = self.table.load();
+        !table.has_model_rules
+            && !table.has_model_mapping
+            && !table.has_mixed_protocols
+            && !table.has_outbound_session_mapping
+            && table.wildcard.nodes.iter().all(|n| {
+                n.auth.oauth_manager().is_none()
+                    && !matches!(
+                        n.effective_cache_mode,
+                        PromptCacheMode::StripOpenAiCacheFields | PromptCacheMode::VolcengineArk
+                    )
+                    && (table.wildcard.nodes.len() == 1 || n.max_retries == 0)
+            })
+    }
+
     pub fn needs_body_inspection(&self) -> bool {
         let table = self.table.load();
         table.has_model_rules
@@ -775,11 +796,10 @@ impl Router {
     /// Read-only visibility check for `/v1/models` (never advances any round-robin cursor).
     pub fn has_accessible_node(&self, model: &str, policy: Option<&AccessPolicy>) -> bool {
         let table = self.table.load();
-        let exact_ok = table.exact.get(model).is_some_and(|pool| {
-            pool.nodes
-                .iter()
-                .any(|n| node_allowed_by_policy(n, policy))
-        });
+        let exact_ok = table
+            .exact
+            .get(model)
+            .is_some_and(|pool| pool.nodes.iter().any(|n| node_allowed_by_policy(n, policy)));
         if exact_ok {
             return true;
         }
@@ -1189,9 +1209,7 @@ fn resolve_effective_cache_mode(
         if host == "api.deepseek.com" || host.ends_with(".deepseek.com") || volcengine_host {
             return PromptCacheMode::StripOpenAiCacheFields;
         }
-        if host == "api.openai.com"
-            || host.ends_with(".openai.azure.com")
-            || host == "chatgpt.com"
+        if host == "api.openai.com" || host.ends_with(".openai.azure.com") || host == "chatgpt.com"
         {
             return PromptCacheMode::OpenAi;
         }
@@ -1300,19 +1318,29 @@ mod tests {
     fn deduplicates_version_segments_for_v1_v3_and_v1beta() {
         let ep_v1 = ParsedEndpoint::parse("https://openrouter.ai/api/v1").unwrap();
         assert_eq!(
-            ep_v1.build_target_uri("/v1/chat/completions").unwrap().to_string(),
+            ep_v1
+                .build_target_uri("/v1/chat/completions")
+                .unwrap()
+                .to_string(),
             "https://openrouter.ai/api/v1/chat/completions"
         );
 
         let ep_v3 = ParsedEndpoint::parse("https://ark.cn-beijing.volces.com/api/v3").unwrap();
         assert_eq!(
-            ep_v3.build_target_uri("/v1/chat/completions").unwrap().to_string(),
+            ep_v3
+                .build_target_uri("/v1/chat/completions")
+                .unwrap()
+                .to_string(),
             "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
         );
 
-        let ep_plan_v1 = ParsedEndpoint::parse("https://ark.cn-beijing.volces.com/api/plan/v1").unwrap();
+        let ep_plan_v1 =
+            ParsedEndpoint::parse("https://ark.cn-beijing.volces.com/api/plan/v1").unwrap();
         assert_eq!(
-            ep_plan_v1.build_target_uri("/v1/messages").unwrap().to_string(),
+            ep_plan_v1
+                .build_target_uri("/v1/messages")
+                .unwrap()
+                .to_string(),
             "https://ark.cn-beijing.volces.com/api/plan/v1/messages"
         );
 
@@ -1322,7 +1350,10 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            exact.build_target_uri("/v1/chat/completions").unwrap().to_string(),
+            exact
+                .build_target_uri("/v1/chat/completions")
+                .unwrap()
+                .to_string(),
             "https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions"
         );
     }
@@ -1336,15 +1367,22 @@ mod tests {
         let multi = make_node(
             "agent-plan-multi",
             vec![
-                (ProtocolFamily::Anthropic, "https://ark.cn-beijing.volces.com/api/plan/v1"),
-                (ProtocolFamily::OpenAi, "https://ark.cn-beijing.volces.com/api/plan/v3"),
+                (
+                    ProtocolFamily::Anthropic,
+                    "https://ark.cn-beijing.volces.com/api/plan/v1",
+                ),
+                (
+                    ProtocolFamily::OpenAi,
+                    "https://ark.cn-beijing.volces.com/api/plan/v3",
+                ),
             ],
         );
 
         let router = Router::new(&[openai_only, multi], None).unwrap();
 
         for _ in 0..4 {
-            let cands = router.select_candidates(Some("ark-code-latest"), Some(ProtocolFamily::Anthropic));
+            let cands =
+                router.select_candidates(Some("ark-code-latest"), Some(ProtocolFamily::Anthropic));
             assert_eq!(cands[0].name, "agent-plan-multi");
             let (proto, ep) = cands[0].resolve_endpoint(Some(ProtocolFamily::Anthropic));
             assert_eq!(proto, ProtocolFamily::Anthropic);
@@ -1400,7 +1438,10 @@ mod tests {
                 other => panic!("unexpected primary node: {other}"),
             }
         }
-        assert!(b_hrw > 400 && c_hrw > 400, "HRW skewed: b={b_hrw}, c={c_hrw}");
+        assert!(
+            b_hrw > 400 && c_hrw > 400,
+            "HRW skewed: b={b_hrw}, c={c_hrw}"
+        );
 
         // 2. Smooth WRR without affinity -> exact 50/50 split and zero burst
         let mut b_rr = 0usize;
@@ -1418,7 +1459,10 @@ mod tests {
                 other => panic!("unexpected primary node: {other}"),
             }
         }
-        assert!(b_rr >= 48 && c_rr >= 48, "Smooth WRR skewed: b={b_rr}, c={c_rr}");
+        assert!(
+            b_rr >= 48 && c_rr >= 48,
+            "Smooth WRR skewed: b={b_rr}, c={c_rr}"
+        );
     }
 
     #[test]
@@ -1466,22 +1510,54 @@ mod tests {
     #[test]
     fn preview_preserves_the_next_route_and_respects_model_and_channel_access() {
         let configs = [
-            make_node_with("a", vec![(ProtocolFamily::OpenAi, "https://a.example/v1")], vec!["shared"], 2, None),
-            make_node_with("b", vec![(ProtocolFamily::OpenAi, "https://b.example/v1")], vec!["shared"], 1, None),
-            make_node_with("private", vec![(ProtocolFamily::OpenAi, "https://private.example/v1")], vec!["shared"], 10, Some(8)),
+            make_node_with(
+                "a",
+                vec![(ProtocolFamily::OpenAi, "https://a.example/v1")],
+                vec!["shared"],
+                2,
+                None,
+            ),
+            make_node_with(
+                "b",
+                vec![(ProtocolFamily::OpenAi, "https://b.example/v1")],
+                vec!["shared"],
+                1,
+                None,
+            ),
+            make_node_with(
+                "private",
+                vec![(ProtocolFamily::OpenAi, "https://private.example/v1")],
+                vec!["shared"],
+                10,
+                Some(8),
+            ),
         ];
         let router = Router::new(&configs, None).unwrap();
         let control = Router::new(&configs, None).unwrap();
         let policy = AccessPolicy::new(Some(7), None, Some(vec!["shared".into()]));
         let protocol = Some(ProtocolFamily::OpenAi);
-        let names = |plan: RoutePlan| plan.candidates.iter().map(|node| node.name.clone()).collect::<Vec<_>>();
+        let names = |plan: RoutePlan| {
+            plan.candidates
+                .iter()
+                .map(|node| node.name.clone())
+                .collect::<Vec<_>>()
+        };
 
         for _ in 0..8 {
             let expected = names(control.plan_route(Some("shared"), protocol, Some(&policy), None));
             assert_eq!(expected.len(), 2);
-            assert_eq!(names(router.preview_route("shared", protocol, &policy)), expected);
-            assert_eq!(names(router.preview_route("shared", protocol, &policy)), expected);
-            assert_eq!(names(router.plan_route(Some("shared"), protocol, Some(&policy), None)), expected);
+            assert_eq!(
+                names(router.preview_route("shared", protocol, &policy)),
+                expected
+            );
+            assert_eq!(
+                names(router.preview_route("shared", protocol, &policy)),
+                expected
+            );
+            assert_eq!(
+                names(router.plan_route(Some("shared"), protocol, Some(&policy), None)),
+                expected
+            );
         }
         let denied = router.preview_route("restricted", protocol, &policy);
         assert!(denied.blocked_by_policy);
@@ -1574,9 +1650,21 @@ mod tests {
     #[test]
     fn same_named_private_channels_do_not_conflict_across_users() {
         let endpoint = vec![(ProtocolFamily::Anthropic, "https://api.anthropic.com")];
-        let mut user1_ch = make_node_with("claude", endpoint.clone(), vec!["claude-sonnet-4"], 1, Some(1));
+        let mut user1_ch = make_node_with(
+            "claude",
+            endpoint.clone(),
+            vec!["claude-sonnet-4"],
+            1,
+            Some(1),
+        );
         user1_ch.id = "up_user1".into();
-        let mut user2_ch = make_node_with("claude", endpoint.clone(), vec!["claude-sonnet-4"], 1, Some(2));
+        let mut user2_ch = make_node_with(
+            "claude",
+            endpoint.clone(),
+            vec!["claude-sonnet-4"],
+            1,
+            Some(2),
+        );
         user2_ch.id = "up_user2".into();
         let mut global_ch = make_node_with("backup", endpoint, vec!["claude-sonnet-4"], 10, None);
         global_ch.id = "up_global".into();
@@ -1613,19 +1701,34 @@ mod tests {
         let router = Router::new(&[up1, up2], None).unwrap();
 
         let aff_hash = 0x55aa_1122_3344_5566_u64;
-        let initial = router.plan_route(Some("gpt-4o"), Some(ProtocolFamily::OpenAi), None, Some(aff_hash));
+        let initial = router.plan_route(
+            Some("gpt-4o"),
+            Some(ProtocolFamily::OpenAi),
+            None,
+            Some(aff_hash),
+        );
         let primary = initial.candidates[0].clone();
         let backup = initial.candidates[1].clone();
 
         // Simulate primary cooldown -> failover to backup -> record sticky
         primary.mark_cooldown(30);
-        let during_cd = router.plan_route(Some("gpt-4o"), Some(ProtocolFamily::OpenAi), None, Some(aff_hash));
+        let during_cd = router.plan_route(
+            Some("gpt-4o"),
+            Some(ProtocolFamily::OpenAi),
+            None,
+            Some(aff_hash),
+        );
         assert_eq!(during_cd.candidates[0].name, backup.name);
         router.record_failover_success(aff_hash, &backup.name);
 
         // Recover primary -> sticky cache keeps session on healthy backup!
         primary.cooldown_until_ms.store(0, Ordering::Relaxed);
-        let after_recover = router.plan_route(Some("gpt-4o"), Some(ProtocolFamily::OpenAi), None, Some(aff_hash));
+        let after_recover = router.plan_route(
+            Some("gpt-4o"),
+            Some(ProtocolFamily::OpenAi),
+            None,
+            Some(aff_hash),
+        );
         assert_eq!(after_recover.candidates[0].name, backup.name);
         assert!(after_recover.sticky_hit);
     }
@@ -1648,23 +1751,39 @@ mod tests {
         );
         let router = Router::new(&[up1.clone(), up2.clone()], None).unwrap();
 
-        let first = router.plan_route(Some("gpt-4o"), Some(ProtocolFamily::OpenAi), None, None).candidates[0].name.clone();
+        let first = router
+            .plan_route(Some("gpt-4o"), Some(ProtocolFamily::OpenAi), None, None)
+            .candidates[0]
+            .name
+            .clone();
         for _ in 0..10 {
             assert!(router.has_accessible_node("gpt-4o", None));
         }
-        let second = router.plan_route(Some("gpt-4o"), Some(ProtocolFamily::OpenAi), None, None).candidates[0].name.clone();
+        let second = router
+            .plan_route(Some("gpt-4o"), Some(ProtocolFamily::OpenAi), None, None)
+            .candidates[0]
+            .name
+            .clone();
         assert_ne!(first, second);
 
         // Quota exhaustion demotes up-1 and survives reload
         router.set_quota_exhausted("up-1", true);
         router.reload(&[up1, up2]).unwrap();
         for _ in 0..5 {
-            let picked = router.plan_route(Some("gpt-4o"), Some(ProtocolFamily::OpenAi), None, None).candidates[0].name.clone();
+            let picked = router
+                .plan_route(Some("gpt-4o"), Some(ProtocolFamily::OpenAi), None, None)
+                .candidates[0]
+                .name
+                .clone();
             assert_eq!(picked, "up-2");
         }
 
         // Transient failure exponential backoff and success reset
-        let node = router.all_nodes().into_iter().find(|n| n.name == "up-2").unwrap();
+        let node = router
+            .all_nodes()
+            .into_iter()
+            .find(|n| n.name == "up-2")
+            .unwrap();
         node.record_transient_failure(3);
         assert!(node.is_cooling_down(now_epoch_ms()));
         node.record_success();
@@ -1673,7 +1792,10 @@ mod tests {
 
     #[test]
     fn auto_detects_provider_prompt_cache_mode_and_respects_overrides() {
-        let grok = make_node("grok", vec![(ProtocolFamily::OpenAi, "https://api.x.ai/v1")]);
+        let grok = make_node(
+            "grok",
+            vec![(ProtocolFamily::OpenAi, "https://api.x.ai/v1")],
+        );
         let grok_node = UpstreamNode::from_config(&grok, None).unwrap();
         assert_eq!(grok_node.effective_cache_mode, PromptCacheMode::XaiGrok);
         assert_eq!(
@@ -1720,7 +1842,10 @@ mod tests {
         // Explicit Passthrough disables auto OpenAiResponses `session_id` injection
         let mut custom_resp = make_node(
             "resp-pass",
-            vec![(ProtocolFamily::OpenAiResponses, "https://custom.example.com/v1")],
+            vec![(
+                ProtocolFamily::OpenAiResponses,
+                "https://custom.example.com/v1",
+            )],
         );
         custom_resp.prompt_cache_mode = PromptCacheMode::Passthrough;
         let pass_node = UpstreamNode::from_config(&custom_resp, None).unwrap();
@@ -1730,7 +1855,10 @@ mod tests {
         );
 
         // Explicit `session_header_out` overrides any built-in cache mode
-        let mut custom_hdr = make_node("grok-custom", vec![(ProtocolFamily::OpenAi, "https://api.x.ai/v1")]);
+        let mut custom_hdr = make_node(
+            "grok-custom",
+            vec![(ProtocolFamily::OpenAi, "https://api.x.ai/v1")],
+        );
         custom_hdr.session_header_out = Some("x-custom-conv".into());
         let custom_node = UpstreamNode::from_config(&custom_hdr, None).unwrap();
         assert_eq!(
@@ -1741,9 +1869,18 @@ mod tests {
         let opencode = make_node(
             "opencode-go",
             vec![
-                (ProtocolFamily::OpenAi, "https://opencode.ai/zen/go/v1/chat/completions"),
-                (ProtocolFamily::OpenAiResponses, "https://opencode.ai/zen/go/v1/responses"),
-                (ProtocolFamily::Anthropic, "https://opencode.ai/zen/go/v1/messages"),
+                (
+                    ProtocolFamily::OpenAi,
+                    "https://opencode.ai/zen/go/v1/chat/completions",
+                ),
+                (
+                    ProtocolFamily::OpenAiResponses,
+                    "https://opencode.ai/zen/go/v1/responses",
+                ),
+                (
+                    ProtocolFamily::Anthropic,
+                    "https://opencode.ai/zen/go/v1/messages",
+                ),
             ],
         );
         let oc_node = UpstreamNode::from_config(&opencode, None).unwrap();

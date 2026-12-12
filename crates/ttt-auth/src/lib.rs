@@ -12,7 +12,7 @@ use ttt_core::{GatewayError, UpstreamAuthConfig, UpstreamConfig};
 pub use api_key::ApiKeyPool;
 pub use client::{DeviceCodeResponse, OAuthHttpClient, TokenEndpointResponse};
 pub use oauth::{OAuthClientMeta, OAuthTokenManager, OAuthTokenState, RefreshedToken};
-pub use pkce::{build_authorize_url, generate_state, parse_authorization_input, PkceChallenge};
+pub use pkce::{PkceChallenge, build_authorize_url, generate_state, parse_authorization_input};
 pub use store::{EncryptedTokenStore, StoredOAuthToken, TokenStore};
 
 /// Pre-encoded HTTP authentication header ready for zero-allocation injection.
@@ -119,7 +119,10 @@ impl AuthProvider {
 
     /// Lock-free acquisition of an upstream credential with optional affinity pinning.
     #[inline]
-    pub fn acquire_with_affinity(&self, affinity_hash: Option<u64>) -> (CredentialHandle, Credential) {
+    pub fn acquire_with_affinity(
+        &self,
+        affinity_hash: Option<u64>,
+    ) -> (CredentialHandle, Credential) {
         match self {
             Self::ApiKey(pool) => {
                 let (idx, cred) = pool.acquire_with_affinity(affinity_hash);
@@ -142,10 +145,12 @@ impl AuthProvider {
     }
 
     /// Notify the provider that a credential encountered 429 rate-limiting.
-    pub fn on_rate_limited(&self, handle: CredentialHandle, cooldown_secs: u64) {
+    pub fn on_rate_limited(&self, handle: CredentialHandle, cooldown_secs: u64) -> bool {
         if let (Self::ApiKey(pool), CredentialHandle::ApiKeySlot(idx)) = (self, handle) {
             pool.mark_cooldown(idx, cooldown_secs);
+            return !pool.has_available_key();
         }
+        true
     }
 
     pub fn oauth_manager(&self) -> Option<&OAuthTokenManager> {

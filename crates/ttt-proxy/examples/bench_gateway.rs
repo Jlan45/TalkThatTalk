@@ -5,13 +5,13 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::stream;
-use http::{header, Request, Response, StatusCode};
+use http::{Request, Response, StatusCode, header};
 use http_body::Frame;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use tokio::net::TcpListener;
@@ -39,7 +39,7 @@ async fn spawn_mock_upstream() -> SocketAddr {
                 let io = TokioIo::new(stream);
                 let svc = service_fn(|req: Request<Incoming>| async move {
                     let path = req.uri().path().to_string();
-                    let _ = req.into_body().collect().await;
+                    let payload = req.into_body().collect().await.unwrap().to_bytes();
 
                     if path.ends_with("/messages") {
                         let chunks = vec![
@@ -65,7 +65,7 @@ async fn spawn_mock_upstream() -> SocketAddr {
                         );
                     }
 
-                    if path.contains("stream") {
+                    if memchr::memmem::find(&payload, br#""stream":true"#).is_some() {
                         let chunks = vec![
                             Ok(Frame::data(Bytes::from_static(
                                 b"data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
@@ -102,9 +102,7 @@ async fn spawn_mock_upstream() -> SocketAddr {
 
 async fn spawn_gateway(upstream_addr: SocketAddr) -> SocketAddr {
     let (tap_tx, mut tap_rx) = mpsc::channel::<TapEvent>(4096);
-    tokio::spawn(async move {
-        while tap_rx.recv().await.is_some() {}
-    });
+    tokio::spawn(async move { while tap_rx.recv().await.is_some() {} });
 
     let cfg = GatewayConfig {
         server: ServerConfig {
@@ -223,7 +221,19 @@ async fn run_bench(
             .body(Full::new(payload.clone()))
             .unwrap();
         let resp = client.request(req).await.unwrap();
-        let _ = resp.into_body().collect().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        if payload.windows(13).any(|s| s == br#""stream":true"#) {
+            let wire = std::str::from_utf8(&bytes).unwrap();
+            assert!(
+                wire.contains("data: [DONE]")
+                    && (wire.contains(r#""content":"ok""#) || wire.contains(r#""content":"hi""#)),
+                "{wire}"
+            );
+        } else {
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["choices"][0]["message"]["content"], "ok");
+        }
     }
 
     let per_worker = total_reqs / concurrency;
@@ -291,7 +301,7 @@ async fn main() {
     .await;
 
     run_bench(
-        "TTT Zero-Copy Pass-Through (JSON)",
+        "TTT Native Chat (JSON)",
         format!("http://{gw_addr}/v1/chat/completions"),
         Bytes::from_static(br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#),
         concurrency,
@@ -300,9 +310,11 @@ async fn main() {
     .await;
 
     run_bench(
-        "TTT Zero-Copy Stream (SSE)",
-        format!("http://{gw_addr}/v1/stream"),
-        Bytes::from_static(br#"{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}"#),
+        "TTT Native Chat (SSE)",
+        format!("http://{gw_addr}/v1/chat/completions"),
+        Bytes::from_static(
+            br#"{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        ),
         concurrency,
         total_reqs,
     )

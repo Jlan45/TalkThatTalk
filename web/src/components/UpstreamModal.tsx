@@ -1694,7 +1694,7 @@ export function UpstreamModal({ initial, antigravityOAuthDefaults, onClose, onSa
                         />
                       </div>
                       <div className="form-field">
-                        <label className="form-label">首字节前最大重试次数</label>
+                        <label className="form-label">候选池切换次数</label>
                         <input
                           className="input"
                           type="number"
@@ -1702,6 +1702,7 @@ export function UpstreamModal({ initial, antigravityOAuthDefaults, onClose, onSa
                           value={maxRetries}
                           onChange={(e) => setMaxRetries(e.target.value)}
                         />
+                        <small className="muted">取所有候选渠道中的最大值。每个渠道最多尝试一次，单渠道不会自动切换。</small>
                       </div>
                       <div className="form-field full">
                         <label className="form-label">模型重定向映射 JSON</label>

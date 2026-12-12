@@ -5,8 +5,8 @@ use std::sync::Mutex;
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use ttt_core::{GatewayError, OAuthStorageConfig};

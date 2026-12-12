@@ -298,10 +298,12 @@ export const gatewayApi = {
 
   streamPlaygroundChat: (
     model: string,
-    messages: { role: "user" | "assistant"; content: string }[]
+    messages: { role: "user" | "assistant"; content: string }[],
+    signal: AbortSignal
   ) =>
     requestRaw("/playground/chat/completions", {
       method: "POST",
+      signal,
       body: JSON.stringify({ model, messages, stream: true }),
     }),
 

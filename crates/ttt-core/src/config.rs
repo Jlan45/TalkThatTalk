@@ -84,12 +84,12 @@ pub struct OAuthStorageConfig {
     #[serde(default = "default_db_path")]
     pub db_path: String,
 
-    /// Path to AES-256-GCM encrypted OAuth token store file.
+    /// Standalone file store path. Server and CLI use the encrypted SQLite token table.
     #[serde(default = "default_token_store_path")]
     pub store_path: String,
 
     /// Environment variable containing a base64-encoded 32-byte master key.
-    /// If unset, a local 0600 key file next to `store_path` is used or created automatically.
+    /// If unset, the server uses a local 0600 key next to the database.
     #[serde(default = "default_master_key_env")]
     pub master_key_env: String,
 }
@@ -154,7 +154,7 @@ pub struct ServerConfig {
     pub admin_api_key: Option<String>,
 
     /// Maximum request body size (bytes) eligible for lightweight model extraction/rewriting.
-    /// Larger bodies bypass inspection and stream directly to the default upstream.
+    /// When inspection is required, larger bodies are rejected with HTTP 413.
     #[serde(default = "default_max_inspect_bytes")]
     pub max_inspect_body_bytes: usize,
 }
@@ -205,9 +205,17 @@ pub struct PoolConfig {
 
     #[serde(default = "default_connect_timeout_ms")]
     pub connect_timeout_ms: u64,
+    #[serde(default = "default_response_timeout")]
+    pub response_header_timeout_secs: u64,
+    #[serde(default = "default_response_timeout")]
+    pub response_idle_timeout_secs: u64,
 
     #[serde(default = "default_true")]
     pub http2_adaptive_window: bool,
+}
+
+fn default_response_timeout() -> u64 {
+    120
 }
 
 impl Default for PoolConfig {
@@ -216,6 +224,8 @@ impl Default for PoolConfig {
             idle_timeout_secs: default_idle_timeout_secs(),
             max_idle_per_host: default_max_idle_per_host(),
             connect_timeout_ms: default_connect_timeout_ms(),
+            response_header_timeout_secs: default_response_timeout(),
+            response_idle_timeout_secs: default_response_timeout(),
             http2_adaptive_window: true,
         }
     }
@@ -230,6 +240,10 @@ pub struct TelemetryConfig {
     /// Retain full model request & response payloads on disk as daily JSONL archives.
     #[serde(default = "default_true")]
     pub archive_payloads: bool,
+    #[serde(default = "default_payload_limit")]
+    pub max_archive_body_bytes: usize,
+    #[serde(default)]
+    pub archive_retention_days: u32,
 
     /// Directory for daily JSONL payload archive files (defaults to `<db_dir>/payloads`).
     #[serde(default)]
@@ -252,11 +266,16 @@ impl TelemetryConfig {
     }
 }
 
+fn default_payload_limit() -> usize {
+    16 * 1024 * 1024
+}
 impl Default for TelemetryConfig {
     fn default() -> Self {
         Self {
             tap_channel_capacity: default_tap_capacity(),
             archive_payloads: true,
+            max_archive_body_bytes: default_payload_limit(),
+            archive_retention_days: 0,
             payload_archive_dir: None,
         }
     }
@@ -357,7 +376,7 @@ pub struct UpstreamConfig {
     #[serde(default = "default_cooldown_secs")]
     pub default_cooldown_secs: u64,
 
-    /// Maximum pre-first-byte retries on transient upstream failures.
+    /// The largest max_retries across candidates limits failover to other channels.
     #[serde(default = "default_max_retries")]
     pub max_retries: usize,
 
@@ -999,8 +1018,12 @@ impl UpstreamConfig {
 
 impl GatewayConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, GatewayError> {
-        let content = std::fs::read_to_string(path.as_ref())
-            .map_err(|e| GatewayError::Config(format!("failed to read config file: {e}")))?;
+        let content = std::fs::read_to_string(path.as_ref()).map_err(|e| {
+            GatewayError::Config(format!(
+                "failed to read config file {}: {e}",
+                path.as_ref().display()
+            ))
+        })?;
         let cfg: Self = toml::from_str(&content)
             .map_err(|e| GatewayError::Config(format!("failed to parse TOML config: {e}")))?;
         cfg.validate()?;
@@ -1008,6 +1031,14 @@ impl GatewayConfig {
     }
 
     pub fn validate(&self) -> Result<(), GatewayError> {
+        if self.telemetry.tap_channel_capacity == 0
+            || self.pool.response_header_timeout_secs == 0
+            || self.pool.response_idle_timeout_secs == 0
+        {
+            return Err(GatewayError::Config(
+                "tap_channel_capacity and response timeouts must be positive".into(),
+            ));
+        }
         for up in &self.upstreams {
             up.validate()?;
         }

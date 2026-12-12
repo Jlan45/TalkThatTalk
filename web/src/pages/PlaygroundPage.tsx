@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { gatewayApi } from "../api/client";
 import { IconPlay } from "../components/Icons";
 
@@ -26,6 +26,7 @@ export function PlaygroundPage() {
   const [messages, setMessages] = useState<ChatTurn[]>([]);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const active = useRef<AbortController | null>(null);
   const model = models.includes(selectedModel) ? selectedModel : models[0] ?? "";
 
   useEffect(() => {
@@ -40,13 +41,15 @@ export function PlaygroundPage() {
       .finally(() => {
         if (!controller.signal.aborted) setLoadingModels(false);
       });
-    return () => controller.abort();
+    return () => { controller.abort(); active.current?.abort(); active.current = null; };
   }, []);
 
   const handleSend = async () => {
     const text = prompt.trim();
     if (!text || sending || loadingModels || !model) return;
 
+    const controller = new AbortController();
+    active.current = controller;
     setError(null);
     setPrompt("");
     const userTurn: ChatTurn = { id: `u-${Date.now()}`, role: "user", content: text };
@@ -91,10 +94,12 @@ export function PlaygroundPage() {
       const res = await gatewayApi.streamPlaygroundChat(
         model,
         nextHistory
-          .filter(({ role, content, incomplete }) => role !== "assistant" || (content !== "" && !incomplete))
-          .map(({ role, content }) => ({ role, content }))
+          .filter(({ role, content, incomplete }) => !incomplete && (role !== "assistant" || content !== ""))
+          .map(({ role, content }) => ({ role, content })),
+        controller.signal
       );
 
+      controller.signal.throwIfAborted();
       const rawUpstreamHeader = res.headers.get("x-ttt-upstream");
       if (rawUpstreamHeader) {
         try {
@@ -110,6 +115,7 @@ export function PlaygroundPage() {
       let completed = false;
       if (res.headers.get("content-type")?.split(";")[0].trim().toLowerCase() === "application/json") {
         const payload = await res.json();
+        controller.signal.throwIfAborted();
         if (payload?.error) throw new Error(payload.error.message ?? "上游响应失败");
         const message = payload?.choices?.[0]?.message;
         if (!message) throw new Error("上游未返回有效的回答");
@@ -123,6 +129,7 @@ export function PlaygroundPage() {
 
       while (reader) {
         const { done, value } = await reader.read();
+        controller.signal.throwIfAborted();
         const elapsed = Math.round(performance.now() - startedAt);
         let changed = false;
         if (firstByteMs === undefined && value?.byteLength) {
@@ -193,16 +200,21 @@ export function PlaygroundPage() {
       );
     } catch (e) {
       void reader?.cancel().catch(() => {});
-      setError((e as Error).message);
+      if (active.current !== controller) return;
+      setError(controller.signal.aborted ? "已停止生成" : (e as Error).message);
+      setPrompt((draft) => draft || text);
       const durationMs = Math.round(performance.now() - startedAt);
       setMessages((prev) => prev
         .filter((m) => m.id !== assistantId || content || reasoning)
-        .map((m) => m.id === assistantId ? {
+        .map((m) => m.id === userTurn.id ? { ...m, incomplete: true } : m.id === assistantId ? {
           ...m, content, reasoning, firstByteMs, ttftMs, firstAnswerMs, durationMs,
           upstream: upstreamHeader, streaming: false, incomplete: true,
         } : m));
     } finally {
-      setSending(false);
+      if (active.current === controller) {
+        active.current = null;
+        setSending(false);
+      }
     }
   };
 
@@ -211,7 +223,14 @@ export function PlaygroundPage() {
       <div className="page-header" style={{ marginBottom: 14 }}>
         <h1 className="page-title">Playground</h1>
         <div className="actions-row">
-          <button className="btn btn-ghost btn-sm" onClick={() => setMessages([])}>
+          {sending && <button className="btn btn-ghost btn-sm" onClick={() => active.current?.abort()}>停止生成</button>}
+          <button className="btn btn-ghost btn-sm" onClick={() => {
+            active.current?.abort();
+            active.current = null;
+            setSending(false);
+            setMessages([]);
+            setError(null);
+          }}>
             清空对话
           </button>
         </div>

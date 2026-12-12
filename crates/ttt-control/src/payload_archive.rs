@@ -110,8 +110,9 @@ impl PayloadArchive {
     }
 
     pub fn append(&self, record: &RequestPayloadRecord) -> Result<PayloadLocation, GatewayError> {
-        let mut line = serde_json::to_vec(record)
-            .map_err(|e| GatewayError::Internal(format!("failed to serialize payload record: {e}")))?;
+        let mut line = serde_json::to_vec(record).map_err(|e| {
+            GatewayError::Internal(format!("failed to serialize payload record: {e}"))
+        })?;
         line.push(b'\n');
 
         let file_name = daily_file_name(record.timestamp_secs);
@@ -160,7 +161,9 @@ impl PayloadArchive {
             || loc.file_name.contains('\\')
             || loc.file_name.contains("..")
         {
-            return Err(GatewayError::Internal("invalid payload archive file name".into()));
+            return Err(GatewayError::Internal(
+                "invalid payload archive file name".into(),
+            ));
         }
         let path = self.dir.join(&loc.file_name);
         let mut file = File::open(&path).map_err(|e| {
@@ -181,7 +184,7 @@ impl PayloadArchive {
     }
 }
 
-fn daily_file_name(timestamp_secs: u64) -> String {
+pub(crate) fn daily_file_name(timestamp_secs: u64) -> String {
     let (year, month, day) = unix_secs_to_ymd(timestamp_secs);
     format!("{year:04}-{month:02}-{day:02}.jsonl")
 }

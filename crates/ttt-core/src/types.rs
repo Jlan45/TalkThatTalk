@@ -59,7 +59,7 @@ impl StreamFailure {
 /// Zero-copy side-channel events emitted from the hot data plane to async workers.
 ///
 /// `ResponseChunk` carries an O(1) `Bytes::clone()` reference-counted slice so
-/// billing/telemetry never copies payload bytes or blocks the streaming path.
+/// enqueueing shares the payload. A full queue applies backpressure to the next read.
 #[derive(Debug, Clone)]
 pub enum TapEvent {
     RequestStart {

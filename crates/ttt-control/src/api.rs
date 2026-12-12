@@ -8,17 +8,17 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Incoming;
 use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use ttt_auth::{
-    build_authorize_url, generate_state, parse_authorization_input, OAuthHttpClient, PkceChallenge,
-    TokenStore,
+    OAuthHttpClient, PkceChallenge, TokenStore, build_authorize_url, generate_state,
+    parse_authorization_input,
 };
 use ttt_core::{
     ClientKeyConfig, GatewayError, OAuthPreset, PromptCacheMode, ProtocolFamily, ProxyConfig,
@@ -305,12 +305,19 @@ pub struct ControlPlane {
     metrics: Arc<MetricsStore>,
     payload_archive: Option<Arc<PayloadArchive>>,
     quota_monitor: Arc<QuotaMonitor>,
+    quota_task: tokio::task::JoinHandle<()>,
     model_catalog: ModelCatalog,
     updater: Updater,
     pkce_sessions: Mutex<HashMap<String, PendingPkceSession>>,
     proxy_updates: Mutex<()>,
     upstream_updates: Mutex<()>,
     oauth_http: OAuthHttpClient,
+}
+
+impl Drop for ControlPlane {
+    fn drop(&mut self) {
+        self.quota_task.abort();
+    }
 }
 
 impl ControlPlane {
@@ -338,7 +345,17 @@ impl ControlPlane {
                 .flatten()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "admin".to_string());
-            let _ = db.create_user(&legacy_user, &legacy_hash, "admin", true, true, false, &[], false, &[]);
+            let _ = db.create_user(
+                &legacy_user,
+                &legacy_hash,
+                "admin",
+                true,
+                true,
+                false,
+                &[],
+                false,
+                &[],
+            );
         }
 
         let restored_sessions = load_sessions_from_db(&db);
@@ -349,7 +366,7 @@ impl ControlPlane {
             tracing::warn!(error = %err, "failed to restore Clash proxies");
         }
         let quota_monitor = Arc::new(QuotaMonitor::new(Arc::clone(&db), Arc::clone(&engine)));
-        Arc::clone(&quota_monitor).spawn_background_loop();
+        let quota_task = Arc::clone(&quota_monitor).spawn_background_loop();
         Self {
             admin_api_key: Mutex::new(effective_admin),
             sessions: Mutex::new(restored_sessions),
@@ -358,6 +375,7 @@ impl ControlPlane {
             metrics,
             payload_archive: None,
             quota_monitor,
+            quota_task,
             model_catalog: ModelCatalog::new(),
             updater: Updater::new(),
             pkce_sessions: Mutex::new(HashMap::new()),
@@ -447,7 +465,10 @@ impl ControlPlane {
                 let policy = caller.into_access_policy();
                 if path == "/api/v1/models" {
                     json_ok(
-                        &self.model_catalog.inventory(self.engine.router(), &policy).await,
+                        &self
+                            .model_catalog
+                            .inventory(self.engine.router(), &policy)
+                            .await,
                     )
                 } else {
                     self.preview_model_route(req.uri().query().unwrap_or(""), &policy)
@@ -459,7 +480,9 @@ impl ControlPlane {
                 if !auth_initialized {
                     return Ok(json_error(StatusCode::UNAUTHORIZED, "请先登录控制台"));
                 }
-                self.engine.handle_playground(req, caller.into_access_policy()).await
+                self.engine
+                    .handle_playground(req, caller.into_access_policy())
+                    .await
             }
             (Method::GET, "/api/v1/stats") => {
                 if caller.is_admin() {
@@ -471,9 +494,7 @@ impl ControlPlane {
                             let snap = self.metrics.snapshot_from_entries(entries);
                             json_ok(&snap)
                         }
-                        Err(err) => {
-                            json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())
-                        }
+                        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
                     }
                 } else {
                     let snap = self.metrics.snapshot_from_entries(Vec::new());
@@ -504,8 +525,7 @@ impl ControlPlane {
                 if !caller.is_admin() {
                     return Ok(json_error(StatusCode::FORBIDDEN, "需要管理员权限"));
                 }
-                let req_id =
-                    percent_decode(&p["/api/v1/logs/".len()..p.len() - "/payload".len()]);
+                let req_id = percent_decode(&p["/api/v1/logs/".len()..p.len() - "/payload".len()]);
                 self.get_log_payload(&req_id)
             }
             (Method::GET, "/api/v1/keys") => self.list_client_keys(&caller),
@@ -530,8 +550,7 @@ impl ControlPlane {
                 if !caller.is_admin() {
                     return Ok(json_error(StatusCode::FORBIDDEN, "需要管理员权限"));
                 }
-                let name =
-                    percent_decode(&p["/api/v1/proxies/".len()..p.len() - "/test".len()]);
+                let name = percent_decode(&p["/api/v1/proxies/".len()..p.len() - "/test".len()]);
                 self.test_proxy(&name, req).await
             }
             (Method::PUT, p) if p.starts_with("/api/v1/proxies/") => {
@@ -591,13 +610,14 @@ impl ControlPlane {
             (Method::POST, "/api/v1/upstreams") => self.create_upstream(&caller, req).await,
             (Method::POST, "/api/v1/upstreams/fetch-models") => {
                 if !caller.can_create_private_upstream() {
-                    return Ok(json_error(StatusCode::FORBIDDEN, "当前账号未开启自建渠道权限"));
+                    return Ok(json_error(
+                        StatusCode::FORBIDDEN,
+                        "当前账号未开启自建渠道权限",
+                    ));
                 }
                 self.fetch_models_adhoc(req).await
             }
-            (Method::GET, p)
-                if p.starts_with("/api/v1/upstreams/") && p.ends_with("/models") =>
-            {
+            (Method::GET, p) if p.starts_with("/api/v1/upstreams/") && p.ends_with("/models") => {
                 let id = percent_decode(&p["/api/v1/upstreams/".len()..p.len() - "/models".len()]);
                 let models_path = extract_query_param(req.uri().query(), "models_path")
                     .unwrap_or_else(default_models_path);
@@ -624,33 +644,30 @@ impl ControlPlane {
                 if p.starts_with("/api/v1/oauth/preset/") && p.ends_with("/authorize") =>
             {
                 if !caller.can_create_private_upstream() {
-                    return Ok(json_error(StatusCode::FORBIDDEN, "当前账号未开启自建渠道权限"));
+                    return Ok(json_error(
+                        StatusCode::FORBIDDEN,
+                        "当前账号未开启自建渠道权限",
+                    ));
                 }
                 let preset_str = &p["/api/v1/oauth/preset/".len()..p.len() - "/authorize".len()];
                 self.oauth_preset_authorize(preset_str, caller.user_id)
                     .await
             }
-            (Method::POST, p)
-                if p.starts_with("/api/v1/oauth/") && p.ends_with("/authorize") =>
-            {
+            (Method::POST, p) if p.starts_with("/api/v1/oauth/") && p.ends_with("/authorize") => {
                 let id = percent_decode(&p["/api/v1/oauth/".len()..p.len() - "/authorize".len()]);
                 if !self.caller_can_manage_upstream(&caller, &id) {
                     return Ok(json_error(StatusCode::FORBIDDEN, "无权操作该渠道"));
                 }
                 self.oauth_authorize(&id, caller.user_id).await
             }
-            (Method::POST, p)
-                if p.starts_with("/api/v1/oauth/") && p.ends_with("/callback") =>
-            {
+            (Method::POST, p) if p.starts_with("/api/v1/oauth/") && p.ends_with("/callback") => {
                 let id = percent_decode(&p["/api/v1/oauth/".len()..p.len() - "/callback".len()]);
                 if !self.caller_can_manage_upstream(&caller, &id) {
                     return Ok(json_error(StatusCode::FORBIDDEN, "无权操作该渠道"));
                 }
                 self.oauth_callback(&id, caller.user_id, req).await
             }
-            (Method::POST, p)
-                if p.starts_with("/api/v1/oauth/") && p.ends_with("/refresh") =>
-            {
+            (Method::POST, p) if p.starts_with("/api/v1/oauth/") && p.ends_with("/refresh") => {
                 let id = percent_decode(&p["/api/v1/oauth/".len()..p.len() - "/refresh".len()]);
                 if !self.caller_can_manage_upstream(&caller, &id) {
                     return Ok(json_error(StatusCode::FORBIDDEN, "无权操作该渠道"));
@@ -707,7 +724,9 @@ impl ControlPlane {
                 }
             }
             let live_node = nodes.iter().find(|n| n.id == up.id);
-            let cooling_down = live_node.map(|n| n.is_cooling_down(now_ms)).unwrap_or(false);
+            let cooling_down = live_node
+                .map(|n| n.is_cooling_down(now_ms))
+                .unwrap_or(false);
             let can_manage = caller.can_manage_upstream(up.owner_user_id);
 
             let (auth_mode, api_key_count, auth_header_name, auth_header_prefix, oauth_view) =
@@ -792,7 +811,11 @@ impl ControlPlane {
                                     && !has_project,
                                 client_id: if can_manage { client_id.clone() } else { None },
                                 effective_client_id,
-                                redirect_uri: if can_manage { redirect_uri.clone() } else { None },
+                                redirect_uri: if can_manage {
+                                    redirect_uri.clone()
+                                } else {
+                                    None
+                                },
                                 has_client_secret,
                             }),
                         )
@@ -814,9 +837,7 @@ impl ControlPlane {
                     .unwrap_or_default()
             };
 
-            let owner_username = up
-                .owner_user_id
-                .and_then(|uid| user_map.get(&uid).cloned());
+            let owner_username = up.owner_user_id.and_then(|uid| user_map.get(&uid).cloned());
             let scope = if up.owner_user_id.is_some() {
                 "private"
             } else {
@@ -857,7 +878,8 @@ impl ControlPlane {
 
         let antigravity_oauth_defaults = if caller.can_create_private_upstream() {
             let (client_id, client_secret) = OAuthPreset::antigravity_default_credentials();
-            client_id.map(|id| json!({ "client_id": id, "has_client_secret": client_secret.is_some() }))
+            client_id
+                .map(|id| json!({ "client_id": id, "has_client_secret": client_secret.is_some() }))
         } else {
             None
         };
@@ -939,98 +961,100 @@ impl ControlPlane {
 
         // Preserve existing secrets/OAuth fields when left empty during edit.
         if updated.owner_user_id == next[pos].owner_user_id {
-        match (&mut updated.auth, &next[pos].auth) {
-            (
-                UpstreamAuthConfig::ApiKey { keys, .. },
-                UpstreamAuthConfig::ApiKey {
-                    keys: existing_keys,
-                    ..
-                },
-            ) => {
-                if keys.is_empty() {
-                    *keys = existing_keys.clone();
+            match (&mut updated.auth, &next[pos].auth) {
+                (
+                    UpstreamAuthConfig::ApiKey { keys, .. },
+                    UpstreamAuthConfig::ApiKey {
+                        keys: existing_keys,
+                        ..
+                    },
+                ) => {
+                    if keys.is_empty() {
+                        *keys = existing_keys.clone();
+                    }
                 }
+                (
+                    UpstreamAuthConfig::OAuth {
+                        preset,
+                        access_token,
+                        refresh_token,
+                        expires_at,
+                        authorize_url,
+                        device_code_url,
+                        token_url,
+                        client_id,
+                        client_secret,
+                        scopes,
+                        redirect_uri,
+                        token_request_format,
+                        ..
+                    },
+                    UpstreamAuthConfig::OAuth {
+                        access_token: old_at,
+                        refresh_token: old_rt,
+                        expires_at: old_exp,
+                        authorize_url: old_auth_url,
+                        device_code_url: old_dev_url,
+                        token_url: old_tok_url,
+                        client_id: old_cid,
+                        client_secret: old_csec,
+                        scopes: old_scopes,
+                        redirect_uri: old_redir,
+                        token_request_format: old_fmt,
+                        ..
+                    },
+                ) => {
+                    if *preset == Some(OAuthPreset::Antigravity)
+                        && let Some(new_id) = client_id.as_deref()
+                        && Some(new_id) != old_cid.as_deref()
+                        && old_csec
+                            .as_deref()
+                            .is_some_and(|secret| !secret.trim().is_empty())
+                        && client_secret
+                            .as_deref()
+                            .is_none_or(|secret| secret.trim().is_empty())
+                    {
+                        return json_error(
+                            StatusCode::BAD_REQUEST,
+                            "更换 Google OAuth Client ID 时请同时填写配套的 Client Secret",
+                        );
+                    }
+                    if access_token.is_none() {
+                        *access_token = old_at.clone();
+                    }
+                    if refresh_token.is_none() {
+                        *refresh_token = old_rt.clone();
+                    }
+                    if expires_at.is_none() {
+                        *expires_at = *old_exp;
+                    }
+                    if authorize_url.is_none() {
+                        *authorize_url = old_auth_url.clone();
+                    }
+                    if device_code_url.is_none() {
+                        *device_code_url = old_dev_url.clone();
+                    }
+                    if token_url.is_none() {
+                        *token_url = old_tok_url.clone();
+                    }
+                    if client_id.is_none() {
+                        *client_id = old_cid.clone();
+                    }
+                    if client_secret.is_none() {
+                        *client_secret = old_csec.clone();
+                    }
+                    if scopes.is_empty() {
+                        *scopes = old_scopes.clone();
+                    }
+                    if redirect_uri.is_none() {
+                        *redirect_uri = old_redir.clone();
+                    }
+                    if token_request_format.is_none() {
+                        *token_request_format = *old_fmt;
+                    }
+                }
+                _ => {}
             }
-            (
-                UpstreamAuthConfig::OAuth {
-                    preset,
-                    access_token,
-                    refresh_token,
-                    expires_at,
-                    authorize_url,
-                    device_code_url,
-                    token_url,
-                    client_id,
-                    client_secret,
-                    scopes,
-                    redirect_uri,
-                    token_request_format,
-                    ..
-                },
-                UpstreamAuthConfig::OAuth {
-                    access_token: old_at,
-                    refresh_token: old_rt,
-                    expires_at: old_exp,
-                    authorize_url: old_auth_url,
-                    device_code_url: old_dev_url,
-                    token_url: old_tok_url,
-                    client_id: old_cid,
-                    client_secret: old_csec,
-                    scopes: old_scopes,
-                    redirect_uri: old_redir,
-                    token_request_format: old_fmt,
-                    ..
-                },
-            ) => {
-                if *preset == Some(OAuthPreset::Antigravity)
-                    && let Some(new_id) = client_id.as_deref()
-                    && Some(new_id) != old_cid.as_deref()
-                    && old_csec.as_deref().is_some_and(|secret| !secret.trim().is_empty())
-                    && client_secret
-                        .as_deref()
-                        .is_none_or(|secret| secret.trim().is_empty())
-                {
-                    return json_error(
-                        StatusCode::BAD_REQUEST,
-                        "更换 Google OAuth Client ID 时请同时填写配套的 Client Secret",
-                    );
-                }
-                if access_token.is_none() {
-                    *access_token = old_at.clone();
-                }
-                if refresh_token.is_none() {
-                    *refresh_token = old_rt.clone();
-                }
-                if expires_at.is_none() {
-                    *expires_at = *old_exp;
-                }
-                if authorize_url.is_none() {
-                    *authorize_url = old_auth_url.clone();
-                }
-                if device_code_url.is_none() {
-                    *device_code_url = old_dev_url.clone();
-                }
-                if token_url.is_none() {
-                    *token_url = old_tok_url.clone();
-                }
-                if client_id.is_none() {
-                    *client_id = old_cid.clone();
-                }
-                if client_secret.is_none() {
-                    *client_secret = old_csec.clone();
-                }
-                if scopes.is_empty() {
-                    *scopes = old_scopes.clone();
-                }
-                if redirect_uri.is_none() {
-                    *redirect_uri = old_redir.clone();
-                }
-                if token_request_format.is_none() {
-                    *token_request_format = *old_fmt;
-                }
-            }
-            _ => {}
-        }
         }
 
         if let Err(err) = updated.validate() {
@@ -1121,10 +1145,16 @@ impl ControlPlane {
             }
         };
         let Some(defaults) = preset.defaults() else {
-            return json_error(StatusCode::BAD_REQUEST, "preset has no built-in OAuth defaults");
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "preset has no built-in OAuth defaults",
+            );
         };
         let Some(client_id) = defaults.client_id else {
-            return json_error(StatusCode::BAD_REQUEST, "preset has no built-in OAuth client");
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "preset has no built-in OAuth client",
+            );
         };
 
         let scopes: Vec<String> = defaults.scopes.iter().map(|s| (*s).to_string()).collect();
@@ -1191,7 +1221,8 @@ impl ControlPlane {
             return json_error(StatusCode::BAD_REQUEST, "upstream is not in OAuth mode");
         };
         let (client_id, client_secret) = up.auth.oauth_credentials();
-        if let Err(err) = UpstreamAuthConfig::oauth_client_secret(*preset, client_secret.as_deref()) {
+        if let Err(err) = UpstreamAuthConfig::oauth_client_secret(*preset, client_secret.as_deref())
+        {
             return json_error(StatusCode::BAD_REQUEST, &err.to_string());
         }
 
@@ -1317,7 +1348,10 @@ impl ControlPlane {
             return json_error(StatusCode::BAD_REQUEST, "upstream missing OAuth client_id");
         };
         if cid != session.client_id {
-            return json_error(StatusCode::BAD_REQUEST, "OAuth Client ID 已更改，请重新授权");
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "OAuth Client ID 已更改，请重新授权",
+            );
         }
         let client_secret =
             match UpstreamAuthConfig::oauth_client_secret(*preset, client_secret.as_deref()) {
@@ -1440,7 +1474,9 @@ impl ControlPlane {
 
     async fn start_upgrade(&self, req: Request<Incoming>) -> Response<ProxyBody> {
         #[derive(Deserialize)]
-        struct UpgradeRequest { version: String }
+        struct UpgradeRequest {
+            version: String,
+        }
         let req: UpgradeRequest = match read_json_body(req).await {
             Ok(payload) => payload,
             Err(response) => return response,
@@ -1454,8 +1490,13 @@ impl ControlPlane {
         match upgrade::request_upgrade(&req.version).await {
             Ok(()) => json_status(StatusCode::ACCEPTED, &self.updater.status()),
             Err(QueueError::Busy) => json_error(StatusCode::CONFLICT, "已有升级任务正在执行"),
-            Err(QueueError::Rejected) => json_error(StatusCode::CONFLICT, "当前运行版本已变化，请重新检查"),
-            Err(QueueError::Unavailable) => json_error(StatusCode::SERVICE_UNAVAILABLE, "升级服务暂不可用，请刷新状态后重试"),
+            Err(QueueError::Rejected) => {
+                json_error(StatusCode::CONFLICT, "当前运行版本已变化，请重新检查")
+            }
+            Err(QueueError::Unavailable) => json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "升级服务暂不可用，请刷新状态后重试",
+            ),
         }
     }
 
@@ -1479,7 +1520,10 @@ impl ControlPlane {
             return json_error(StatusCode::FORBIDDEN, "此账号无权使用该模型");
         }
         json_ok(
-            &self.model_catalog.preview(self.engine.router(), policy, model, protocol).await,
+            &self
+                .model_catalog
+                .preview(self.engine.router(), policy, model, protocol)
+                .await,
         )
     }
 
@@ -1493,7 +1537,12 @@ impl ControlPlane {
         }
 
         let mut headers = Vec::new();
-        if let Some(key) = payload.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        if let Some(key) = payload
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
             let formatted = match payload.prefix.as_deref() {
                 Some(p) => format!("{p}{key}"),
                 None => key.to_string(),
@@ -1598,7 +1647,10 @@ impl ControlPlane {
             return true;
         }
         let admin_guard = self.admin_api_key.lock().await;
-        admin_guard.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+        admin_guard
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
     }
 
     async fn authenticate_request(&self, headers: &http::HeaderMap) -> Option<CallerIdentity> {
@@ -1721,7 +1773,13 @@ impl ControlPlane {
         if password.len() < 6 {
             return json_error(StatusCode::BAD_REQUEST, "密码长度至少 6 位");
         }
-        if self.db.get_user_by_username(username).ok().flatten().is_some() {
+        if self
+            .db
+            .get_user_by_username(username)
+            .ok()
+            .flatten()
+            .is_some()
+        {
             return json_error(StatusCode::CONFLICT, "用户名已被占用");
         }
 
@@ -1751,7 +1809,9 @@ impl ControlPlane {
             Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
         };
 
-        let token = self.issue_session(user.id, &user.username, &user.role).await;
+        let token = self
+            .issue_session(user.id, &user.username, &user.role)
+            .await;
         json_status(
             StatusCode::CREATED,
             &json!({
@@ -1784,12 +1844,24 @@ impl ControlPlane {
         }
 
         let pw_hash = hash_password(password);
-        let user = match self.db.create_user(username, &pw_hash, "admin", true, true, false, &[], false, &[]) {
+        let user = match self.db.create_user(
+            username,
+            &pw_hash,
+            "admin",
+            true,
+            true,
+            false,
+            &[],
+            false,
+            &[],
+        ) {
             Ok(u) => u,
             Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
         };
 
-        let token = self.issue_session(user.id, &user.username, &user.role).await;
+        let token = self
+            .issue_session(user.id, &user.username, &user.role)
+            .await;
         json_status(
             StatusCode::CREATED,
             &json!({
@@ -1820,7 +1892,9 @@ impl ControlPlane {
                 return json_error(StatusCode::FORBIDDEN, "该账号已被禁用");
             }
             if verify_password(password, &user.password_hash) {
-                let token = self.issue_session(user.id, &user.username, &user.role).await;
+                let token = self
+                    .issue_session(user.id, &user.username, &user.role)
+                    .await;
                 return json_ok(&json!({
                     "token": token,
                     "user": {
@@ -1898,7 +1972,9 @@ impl ControlPlane {
             guard.retain(|_, s| s.user_id != uid);
             save_sessions_to_db(&self.db, &guard);
         }
-        let token = self.issue_session(user.id, &user.username, &user.role).await;
+        let token = self
+            .issue_session(user.id, &user.username, &user.role)
+            .await;
         json_ok(&json!({
             "status": "updated",
             "token": token,
@@ -1961,7 +2037,11 @@ impl ControlPlane {
         };
         let username = payload.username.trim();
         let password = payload.password.trim();
-        let role = if payload.role == "admin" { "admin" } else { "user" };
+        let role = if payload.role == "admin" {
+            "admin"
+        } else {
+            "user"
+        };
 
         if username.is_empty() {
             return json_error(StatusCode::BAD_REQUEST, "用户名不能为空");
@@ -1969,7 +2049,13 @@ impl ControlPlane {
         if password.len() < 6 {
             return json_error(StatusCode::BAD_REQUEST, "密码长度至少 6 位");
         }
-        if self.db.get_user_by_username(username).ok().flatten().is_some() {
+        if self
+            .db
+            .get_user_by_username(username)
+            .ok()
+            .flatten()
+            .is_some()
+        {
             return json_error(StatusCode::CONFLICT, "用户名已存在");
         }
 
@@ -2025,7 +2111,11 @@ impl ControlPlane {
             return json_error(StatusCode::NOT_FOUND, "用户不存在");
         };
 
-        let next_role = if payload.role == "admin" { "admin" } else { "user" };
+        let next_role = if payload.role == "admin" {
+            "admin"
+        } else {
+            "user"
+        };
         let next_enabled = payload.enabled;
 
         // Prevent demoting or disabling the last enabled admin
@@ -2042,7 +2132,12 @@ impl ControlPlane {
             return json_error(StatusCode::BAD_REQUEST, "不能禁用当前登录账号");
         }
 
-        let new_hash = match payload.password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let new_hash = match payload
+            .password
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(pw) => {
                 if pw.len() < 6 {
                     return json_error(StatusCode::BAD_REQUEST, "新密码长度至少 6 位");
@@ -2125,12 +2220,10 @@ impl ControlPlane {
             .unwrap_or(0);
         let q = extract_query_param(query, "q");
         let status = extract_query_param(query, "status");
-        match self.db.list_request_logs_admin(
-            limit,
-            offset,
-            q.as_deref(),
-            status.as_deref(),
-        ) {
+        match self
+            .db
+            .list_request_logs_admin(limit, offset, q.as_deref(), status.as_deref())
+        {
             Ok((logs, total)) => {
                 let mut response = json_ok(&json!({
                     "total": total,
@@ -2302,7 +2395,10 @@ impl ControlPlane {
         }
 
         let owner_for_insert = if is_create { caller.user_id } else { None };
-        if let Err(err) = self.db.upsert_client_key_with_owner(&item, owner_for_insert) {
+        if let Err(err) = self
+            .db
+            .upsert_client_key_with_owner(&item, owner_for_insert)
+        {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string());
         }
         if let Ok(all) = self.db.list_client_keys() {
@@ -2441,11 +2537,16 @@ impl ControlPlane {
             Err(err) => return proxy_update_error(err),
         };
         let found = subscription.nodes.len();
-        subscription.nodes.retain(|proxy| names.insert(proxy.name.clone()));
+        subscription
+            .nodes
+            .retain(|proxy| names.insert(proxy.name.clone()));
         let duplicates = found - subscription.nodes.len();
-        let imported = match self.engine.clash_manager().import(&subscription.nodes, |proxies| {
-            self.db.insert_proxies(proxies)
-        }) {
+        let imported = match self
+            .engine
+            .clash_manager()
+            .import(&subscription.nodes, |proxies| {
+                self.db.insert_proxies(proxies)
+            }) {
             Ok(imported) => imported,
             Err(err) => return proxy_update_error(err),
         };
@@ -2508,18 +2609,20 @@ impl ControlPlane {
         if !list.iter().any(|p| p.name == name) {
             return json_error(StatusCode::NOT_FOUND, &format!("代理 '{name}' 不存在"));
         }
-        if let Err(err) = self.engine.clash_manager().update(name, None, || {
-            self.db.delete_proxy(name).map(|_| ())
-        }) {
+        if let Err(err) = self
+            .engine
+            .clash_manager()
+            .update(name, None, || self.db.delete_proxy(name).map(|_| ()))
+        {
             return proxy_update_error(err);
         }
         json_ok(&json!({ "status": "deleted", "name": name }))
     }
 
     async fn test_proxy(&self, name: &str, req: Request<Incoming>) -> Response<ProxyBody> {
-        let payload: TestProxyPayload = read_json_body(req).await.unwrap_or(TestProxyPayload {
-            target_url: None,
-        });
+        let payload: TestProxyPayload = read_json_body(req)
+            .await
+            .unwrap_or(TestProxyPayload { target_url: None });
         let target = payload
             .target_url
             .as_deref()
@@ -2563,9 +2666,9 @@ async fn fetch_upstream_models_http(
             models_path
         },
     );
-    let target_uri: http::Uri = target_str
-        .parse()
-        .map_err(|e| GatewayError::InvalidRequest(format!("invalid fetch-models URL '{target_str}': {e}")))?;
+    let target_uri: http::Uri = target_str.parse().map_err(|e| {
+        GatewayError::InvalidRequest(format!("invalid fetch-models URL '{target_str}': {e}"))
+    })?;
 
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut http = HttpConnector::new();
@@ -2595,9 +2698,9 @@ async fn fetch_upstream_models_http(
         }
     }
 
-    let req = builder
-        .body(Empty::new())
-        .map_err(|e| GatewayError::InvalidRequest(format!("failed to build fetch-models req: {e}")))?;
+    let req = builder.body(Empty::new()).map_err(|e| {
+        GatewayError::InvalidRequest(format!("failed to build fetch-models req: {e}"))
+    })?;
 
     let resp = tokio::time::timeout(Duration::from_secs(12), client.request(req))
         .await
@@ -2627,8 +2730,9 @@ async fn fetch_upstream_models_http(
 /// Extract model IDs from OpenAI/Anthropic (`data[].id`), Gemini (`models[].name`),
 /// or Ollama (`models[].name`) JSON responses.
 fn parse_models_response(raw: &[u8]) -> Result<Vec<String>, GatewayError> {
-    let val: Value = serde_json::from_slice(raw)
-        .map_err(|e| GatewayError::InvalidRequest(format!("upstream returned invalid JSON: {e}")))?;
+    let val: Value = serde_json::from_slice(raw).map_err(|e| {
+        GatewayError::InvalidRequest(format!("upstream returned invalid JSON: {e}"))
+    })?;
 
     let mut set = BTreeSet::new();
 
@@ -2720,10 +2824,19 @@ async fn read_json_body<T: for<'de> Deserialize<'de>>(
         .into_body()
         .collect()
         .await
-        .map_err(|e| json_error(StatusCode::BAD_REQUEST, &format!("failed to read body: {e}")))?
+        .map_err(|e| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                &format!("failed to read body: {e}"),
+            )
+        })?
         .to_bytes();
-    serde_json::from_slice(&bytes)
-        .map_err(|e| json_error(StatusCode::BAD_REQUEST, &format!("invalid JSON payload: {e}")))
+    serde_json::from_slice(&bytes).map_err(|e| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            &format!("invalid JSON payload: {e}"),
+        )
+    })
 }
 
 fn extract_admin_token(headers: &http::HeaderMap) -> Option<String> {

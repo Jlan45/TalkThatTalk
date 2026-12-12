@@ -45,6 +45,7 @@ export function App() {
   const [healthy, setHealthy] = useState<boolean | null>(null);
 
   // Multi-user auth state
+  const [authError, setAuthError] = useState(false);
   const [authChecked, setAuthChecked] = useState(false);
   const [authInitialized, setAuthInitialized] = useState(false);
   const [allowRegistration, setAllowRegistration] = useState(true);
@@ -64,12 +65,15 @@ export function App() {
   }, [theme]);
 
   const checkAuth = async () => {
+    setAuthChecked(false);
+    setAuthError(false);
     try {
       const st = await gatewayApi.getAuthStatus();
       setAuthInitialized(st.initialized);
       setAllowRegistration(st.allow_registration);
       setCurrentUser(st.authenticated && st.user ? st.user : null);
     } catch {
+      setAuthError(true);
       setCurrentUser(null);
     } finally {
       setAuthChecked(true);
@@ -151,6 +155,13 @@ export function App() {
         加载中...
       </div>
     );
+  }
+
+  if (authError) {
+    return <main style={{ minHeight: "100vh", display: "grid", placeContent: "center", gap: 16 }}>
+      <div role="alert">无法获取登录状态，请检查网络或网关服务。</div>
+      <button className="btn" onClick={() => void checkAuth()}>重新连接</button>
+    </main>;
   }
 
   if (!currentUser) {

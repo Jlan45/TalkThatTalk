@@ -53,14 +53,13 @@ fn load_bootstrap_config(
     db_override: Option<String>,
 ) -> Result<GatewayConfig, Box<dyn std::error::Error + Send + Sync>> {
     let mut cfg = if let Some(path) = config_path {
-        if path.exists() {
-            info!(path = %path.display(), "loading TalkThatTalk bootstrap config");
-            GatewayConfig::from_file(&path)?
-        } else {
-            default_bootstrap_config()
-        }
+        info!(path = %path.display(), "loading TalkThatTalk bootstrap config");
+        GatewayConfig::from_file(&path)?
     } else if PathBuf::from("config.toml").exists() {
-        info!(path = "config.toml", "loading TalkThatTalk bootstrap config");
+        info!(
+            path = "config.toml",
+            "loading TalkThatTalk bootstrap config"
+        );
         GatewayConfig::from_file("config.toml")?
     } else {
         info!("no config.toml found, booting directly with SQLite defaults");
@@ -212,13 +211,10 @@ async fn run_server(
         Arc::clone(&metrics),
         Arc::clone(&db),
         payload_archive.clone(),
+        config.telemetry.clone(),
     ));
 
-    let engine = Arc::new(ProxyEngine::new(
-        &config,
-        Some(tap_tx),
-        Some(token_store),
-    )?);
+    let engine = Arc::new(ProxyEngine::new(&config, Some(tap_tx), Some(token_store))?);
     let control = Arc::new(
         ControlPlane::new(
             config.server.admin_api_key.clone(),
@@ -317,7 +313,11 @@ async fn run_server(
 
     drop(control);
     drop(engine);
-    let _ = tokio::time::timeout(Duration::from_secs(2), tap_worker).await;
+    match tokio::time::timeout(shutdown_timeout, tap_worker).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => error!(%err,"telemetry worker exited unexpectedly"),
+        Err(_) => warn!("telemetry drain timed out; pending events may be lost"),
+    }
     info!("TalkThatTalk gateway stopped");
     Ok(())
 }
@@ -333,7 +333,9 @@ struct PendingPayload {
     response_headers: Vec<(String, String)>,
     response_body: Vec<u8>,
     client_response_body: Vec<u8>,
-    completed_entry: Option<RequestLogEntry>,
+    completed_entry: Option<(RequestLogEntry, std::time::Instant)>,
+    client_finished: bool,
+    remaining: usize,
 }
 
 fn persist_payload_record(
@@ -434,26 +436,42 @@ async fn run_tap_worker(
     metrics: Arc<MetricsStore>,
     db: Arc<GatewayDb>,
     payload_archive: Option<Arc<PayloadArchive>>,
+    config: TelemetryConfig,
 ) {
     let mut active_usage: HashMap<RequestId, UsageAccumulator> = HashMap::new();
     let mut active_payloads: HashMap<RequestId, PendingPayload> = HashMap::new();
     let mut cleanup = tokio::time::interval(Duration::from_secs(15));
     cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut retention = tokio::time::interval(Duration::from_secs(3600));
+    retention.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     const BATCH_SIZE: usize = 64;
     let mut events = Vec::with_capacity(BATCH_SIZE);
     loop {
         tokio::select! {
             biased;
+            _ = retention.tick(), if config.archive_retention_days > 0 => {
+                if let Some(archive) = payload_archive.as_deref() {
+                    match db.expire_archives(archive, config.archive_retention_days) {
+                        Ok(Some(cutoff)) => metrics.clear_expired_payload_flags(cutoff),
+                        Ok(None) => {},
+                        Err(err) => warn!(%err, "payload cleanup failed"),
+                    }
+                }
+                continue;
+            }
             _ = cleanup.tick() => {
+                active_payloads.retain(|req_id, payload| {
+                    let expired = payload.completed_entry.as_ref()
+                        .is_some_and(|(_, time)| time.elapsed() >= Duration::from_secs(120));
+                    if expired {
+                        warn!(%req_id, "discarded incomplete payload after waiting for client stream");
+                    }
+                    !expired
+                });
                 for req_id in metrics.prune_inactive_requests() {
                     active_usage.remove(&req_id);
-                    if let Some(mut payload) = active_payloads.remove(&req_id)
-                        && let Some(entry) = payload.completed_entry.take()
-                        && let Some(archive) = payload_archive.as_deref()
-                    {
-                        persist_payload_record(archive, &db, &metrics, &entry, payload);
-                    }
+                    active_payloads.remove(&req_id);
                 }
             }
             count = rx.recv_many(&mut events, BATCH_SIZE) => {
@@ -463,6 +481,20 @@ async fn run_tap_worker(
             }
         }
         for event in events.drain(..) {
+            // Never publish a partial archive as complete. Metering continues independently.
+            if let TapEvent::RequestChunk { req_id, data }
+            | TapEvent::ResponseChunk { req_id, data }
+            | TapEvent::ClientResponseChunk { req_id, data }
+            | TapEvent::UpstreamRequestBody { req_id, data } = &event
+                && let Some(payload) = active_payloads.get_mut(req_id)
+            {
+                if let Some(remaining) = payload.remaining.checked_sub(data.len()) {
+                    payload.remaining = remaining;
+                } else {
+                    active_payloads.remove(req_id);
+                    warn!(%req_id,"payload exceeded archive byte budget; skipping archive");
+                }
+            }
             match event {
                 TapEvent::RequestStart {
                     req_id,
@@ -494,6 +526,8 @@ async fn run_tap_worker(
                                 response_body: Vec::new(),
                                 client_response_body: Vec::new(),
                                 completed_entry: None,
+                                remaining: config.max_archive_body_bytes,
+                                client_finished: false,
                             },
                         );
                     }
@@ -587,10 +621,12 @@ async fn run_tap_worker(
                             warn!(%req_id, error = %err, "failed to persist request log to SQLite");
                         }
                         if let Some(archive) = payload_archive.as_deref() {
-                            if await_client_end {
-                                if let Some(payload) = active_payloads.get_mut(&req_id) {
-                                    payload.completed_entry = Some(entry.clone());
-                                }
+                            if await_client_end
+                                && let Some(payload) = active_payloads.get_mut(&req_id)
+                                && !payload.client_finished
+                            {
+                                payload.completed_entry =
+                                    Some((entry.clone(), std::time::Instant::now()));
                             } else if let Some(payload) = active_payloads.remove(&req_id) {
                                 persist_payload_record(archive, &db, &metrics, entry, payload);
                             }
@@ -617,8 +653,13 @@ async fn run_tap_worker(
                     );
                 }
                 TapEvent::ClientResponseEnd { req_id } => {
-                    if let Some(mut payload) = active_payloads.remove(&req_id)
-                        && let Some(entry) = payload.completed_entry.take()
+                    if let Some(payload) = active_payloads.get_mut(&req_id) {
+                        payload.client_finished = true;
+                    }
+                    if let Some((entry, _)) = active_payloads
+                        .get_mut(&req_id)
+                        .and_then(|p| p.completed_entry.take())
+                        && let Some(payload) = active_payloads.remove(&req_id)
                         && let Some(archive) = payload_archive.as_deref()
                     {
                         persist_payload_record(archive, &db, &metrics, &entry, payload);
@@ -627,19 +668,21 @@ async fn run_tap_worker(
             }
         }
     }
-    if let Some(archive) = payload_archive.as_deref() {
-        for (_, mut payload) in active_payloads {
-            if let Some(entry) = payload.completed_entry.take() {
-                persist_payload_record(archive, &db, &metrics, &entry, payload);
-            }
-        }
+    if !active_payloads.is_empty() {
+        warn!(
+            count = active_payloads.len(),
+            "discarded incomplete payloads at shutdown"
+        );
     }
 }
 
 #[cfg(target_os = "linux")]
 fn notify_systemd_ready() -> std::io::Result<()> {
     use std::os::linux::net::SocketAddrExt;
-    use std::os::unix::{ffi::OsStrExt, net::{SocketAddr, UnixDatagram}};
+    use std::os::unix::{
+        ffi::OsStrExt,
+        net::{SocketAddr, UnixDatagram},
+    };
 
     if let Some(socket) = std::env::var_os("NOTIFY_SOCKET") {
         let address = if let Some(name) = socket.as_bytes().strip_prefix(b"@") {
@@ -653,11 +696,29 @@ fn notify_systemd_ready() -> std::io::Result<()> {
 }
 
 fn parse_cli() -> Result<CliCommand, Box<dyn std::error::Error + Send + Sync>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_args(std::env::args().skip(1).collect())
+}
+
+fn parse_args(args: Vec<String>) -> Result<CliCommand, Box<dyn std::error::Error + Send + Sync>> {
+    for (i, arg) in args.iter().enumerate() {
+        let (option, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(key, value)| (key, Some(value)));
+        if matches!(
+            option,
+            "--config" | "-c" | "--listen" | "-l" | "--db" | "--upstream" | "-u"
+        ) && inline
+            .or_else(|| args.get(i + 1).map(String::as_str))
+            .is_none_or(|s| s.trim().is_empty() || s.starts_with('-'))
+        {
+            return Err(format!("missing value for {option}").into());
+        }
+    }
     if matches!(args.as_slice(), [arg] if arg == "--version" || arg == "-V") {
         return Ok(CliCommand::Version);
     }
-    if cfg!(target_os = "linux") && matches!(args.as_slice(), [auth, capability]
+    if cfg!(target_os = "linux")
+        && matches!(args.as_slice(), [auth, capability]
         if auth == "auth" && capability == "supports-web-upgrade")
     {
         return Ok(CliCommand::SupportsWebUpgrade);
@@ -700,7 +761,7 @@ fn parse_cli() -> Result<CliCommand, Box<dyn std::error::Error + Send + Sync>> {
                 arg if arg.starts_with("--upstream=") => {
                     upstream = Some(arg["--upstream=".len()..].to_string());
                 }
-                _ => {}
+                arg => return Err(format!("unknown argument: {arg}").into()),
             }
             i += 1;
         }
@@ -758,7 +819,7 @@ fn parse_cli() -> Result<CliCommand, Box<dyn std::error::Error + Send + Sync>> {
             arg if arg.starts_with("--db=") => {
                 db_override = Some(arg["--db=".len()..].to_string());
             }
-            _ => {}
+            arg => return Err(format!("unknown argument: {arg}").into()),
         }
         i += 1;
     }
@@ -840,4 +901,129 @@ fn spawn_sighup_reloader(
     _engine: Arc<ProxyEngine>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async {})
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    #[test]
+    fn rejects_bad_options_and_missing_config() {
+        for input in [
+            "serve --db",
+            "serve --config --listen x",
+            "serve --listen=",
+            "serve --typo",
+            "auth status --db=",
+        ] {
+            assert!(parse_args(input.split_whitespace().map(str::to_owned).collect()).is_err());
+        }
+        assert!(
+            load_bootstrap_config(
+                Some(PathBuf::from("missing-dir-for-test/none.toml")),
+                None,
+                None
+            )
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn archives_require_both_end_events_and_respect_byte_limit() {
+    use std::time::Instant;
+    let db = Arc::new(GatewayDb::open_in_memory([7; 32]).unwrap());
+    let dir = std::env::temp_dir().join(format!("ttt-worker-{}", std::process::id()));
+    let archive = Arc::new(PayloadArchive::open(dir.clone()).unwrap());
+    let (tx, rx) = mpsc::channel(1);
+    let worker = tokio::spawn(run_tap_worker(
+        rx,
+        Arc::new(MetricsStore::new()),
+        db.clone(),
+        Some(archive.clone()),
+        TelemetryConfig {
+            max_archive_body_bytes: 4,
+            ..Default::default()
+        },
+    ));
+    for id in 1..=3 {
+        let req_id = RequestId(id);
+        let lifetime = Arc::new(Instant::now());
+        tx.send(TapEvent::RequestStart {
+            req_id,
+            lifetime: Arc::downgrade(&lifetime),
+            user_id: None,
+            upstream: "mock".into(),
+            upstream_id: "demo".into(),
+            model: None,
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            upstream_path: None,
+            ingress_protocol: None,
+            upstream_protocol: None,
+            request_headers: vec![],
+        })
+        .await
+        .unwrap();
+        tx.send(TapEvent::ResponseChunk {
+            req_id,
+            data: "ok".into(),
+        })
+        .await
+        .unwrap();
+        tx.send(TapEvent::ClientResponseChunk {
+            req_id,
+            data: if id == 3 { "long" } else { "hi" }.into(),
+        })
+        .await
+        .unwrap();
+        let end = TapEvent::ResponseEnd {
+            req_id,
+            lifetime: Some(lifetime),
+            status: http::StatusCode::OK,
+            is_stream: true,
+            stream_failure: None,
+            total_bytes: 2,
+            ttft_ms: None,
+            duration_ms: 1,
+            await_client_end: true,
+        };
+        let client_end = TapEvent::ClientResponseEnd { req_id };
+        let events = if id == 1 {
+            [client_end, end]
+        } else {
+            [end, client_end]
+        };
+        for event in events {
+            tx.send(event).await.unwrap();
+        }
+    }
+    drop(tx);
+    worker.await.unwrap();
+    assert_eq!(db.load_recent_logs(10).unwrap().len(), 3);
+    for id in ["req-1", "req-2"] {
+        let loc = db.get_payload_location(id).unwrap().unwrap();
+        let record = archive.read(&loc).unwrap();
+        assert_eq!(record.response_body, "hi");
+        assert_eq!(record.upstream_response_body.as_deref(), Some("ok"));
+    }
+    assert!(db.get_payload_location("req-3").unwrap().is_none());
+    let loc = db.get_payload_location("req-1").unwrap().unwrap();
+    std::fs::remove_file(dir.join(loc.file_name)).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[tokio::test]
+async fn dropping_control_plane_releases_telemetry_sender() {
+    let db = Arc::new(GatewayDb::open_in_memory([0; 32]).unwrap());
+    let (tx, mut rx) = mpsc::channel(1);
+    let engine = Arc::new(ProxyEngine::new(&default_bootstrap_config(), Some(tx), None).unwrap());
+    let control = ControlPlane::new(None, db, engine, Arc::new(MetricsStore::new()));
+    tokio::task::yield_now().await;
+    drop(control);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

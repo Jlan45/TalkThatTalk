@@ -1,7 +1,7 @@
 pub mod affinity;
 pub mod body;
-pub mod client;
 pub mod clash_manager;
+pub mod client;
 pub mod model_extract;
 pub mod proxy;
 pub mod router;

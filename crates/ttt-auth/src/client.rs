@@ -105,7 +105,9 @@ impl OAuthHttpClient {
                 .await
             {
                 Ok(project_id) => record.set_antigravity_project_id(project_id),
-                Err(error) => warn!(upstream = %upstream.name, %error, "Antigravity authorization succeeded but project discovery needs a retry"),
+                Err(error) => {
+                    warn!(upstream = %upstream.name, %error, "Antigravity authorization succeeded but project discovery needs a retry")
+                }
             }
         }
         Ok(record)
@@ -359,7 +361,9 @@ impl OAuthHttpClient {
 
         loop {
             if tokio::time::Instant::now() >= deadline {
-                return Err(GatewayError::Auth("device code authorization timed out".into()));
+                return Err(GatewayError::Auth(
+                    "device code authorization timed out".into(),
+                ));
             }
             tokio::time::sleep(interval).await;
 

@@ -112,6 +112,13 @@ impl ApiKeyPool {
         }
     }
 
+    pub fn has_available_key(&self) -> bool {
+        let now = now_epoch_ms();
+        self.slots
+            .iter()
+            .any(|slot| slot.cooldown_until_ms.load(Ordering::Relaxed) <= now)
+    }
+
     pub fn len(&self) -> usize {
         self.slots.len()
     }
@@ -193,8 +200,20 @@ mod tests {
         assert_ne!(fallback_idx, pinned_idx);
 
         // Recover pinned slot -> returns to original pinned slot.
-        pool.slots[pinned_idx].cooldown_until_ms.store(0, Ordering::Relaxed);
+        pool.slots[pinned_idx]
+            .cooldown_until_ms
+            .store(0, Ordering::Relaxed);
         let (recovered_idx, _) = pool.acquire_with_affinity(aff);
         assert_eq!(recovered_idx, pinned_idx);
     }
+}
+
+#[test]
+fn cooldown_only_exhausts_the_pool_after_the_last_key() {
+    let pool = ApiKeyPool::new("authorization", None, &["a".into(), "b".into()]).unwrap();
+    pool.mark_cooldown(0, 60);
+    assert!(pool.has_available_key());
+    assert_eq!(pool.acquire().0, 1);
+    pool.mark_cooldown(1, 60);
+    assert!(!pool.has_available_key());
 }

@@ -1,5 +1,5 @@
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use ttt_core::GatewayError;
@@ -48,8 +48,9 @@ pub fn build_authorize_url(
     pkce: &PkceChallenge,
     extra_params: &[(&str, &str)],
 ) -> Result<String, GatewayError> {
-    let mut url = Url::parse(authorize_url)
-        .map_err(|e| GatewayError::Config(format!("invalid authorize_url '{authorize_url}': {e}")))?;
+    let mut url = Url::parse(authorize_url).map_err(|e| {
+        GatewayError::Config(format!("invalid authorize_url '{authorize_url}': {e}"))
+    })?;
 
     {
         let mut qp = url.query_pairs_mut();
@@ -101,20 +102,27 @@ pub fn parse_authorization_input(
             }
         }
         if let Some(err) = error {
-            return Err(GatewayError::Auth(format!("oauth provider returned error: {err}")));
+            return Err(GatewayError::Auth(format!(
+                "oauth provider returned error: {err}"
+            )));
         }
         if let Some(st) = state
             && st != expected_state
         {
-            return Err(GatewayError::Auth("oauth state mismatch (CSRF check failed)".into()));
+            return Err(GatewayError::Auth(
+                "oauth state mismatch (CSRF check failed)".into(),
+            ));
         }
-        return code.ok_or_else(|| GatewayError::Auth("callback URL missing 'code' parameter".into()));
+        return code
+            .ok_or_else(|| GatewayError::Auth("callback URL missing 'code' parameter".into()));
     }
 
     // 2. Claude Code `code#state` format
     if let Some((code, state)) = trimmed.split_once('#') {
         if state != expected_state {
-            return Err(GatewayError::Auth("oauth state mismatch (CSRF check failed)".into()));
+            return Err(GatewayError::Auth(
+                "oauth state mismatch (CSRF check failed)".into(),
+            ));
         }
         if code.is_empty() {
             return Err(GatewayError::Auth("empty code before '#'".into()));

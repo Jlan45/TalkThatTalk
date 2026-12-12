@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -63,7 +63,9 @@ fn auto_detect_probe(cfg: &UpstreamConfig) -> Option<QuotaProbeKind> {
             preset: Some(ttt_core::OAuthPreset::Antigravity),
             ..
         } => Some(QuotaProbeKind::Antigravity),
-        UpstreamAuthConfig::ApiKey { .. } if is_opencode_go(cfg) => Some(QuotaProbeKind::OpenCodeGo),
+        UpstreamAuthConfig::ApiKey { .. } if is_opencode_go(cfg) => {
+            Some(QuotaProbeKind::OpenCodeGo)
+        }
         _ => None,
     }
 }
@@ -74,7 +76,9 @@ fn is_opencode_go(cfg: &UpstreamConfig) -> bool {
             return false;
         };
         uri.scheme_str() == Some("https")
-            && uri.host().is_some_and(|host| host.eq_ignore_ascii_case("opencode.ai"))
+            && uri
+                .host()
+                .is_some_and(|host| host.eq_ignore_ascii_case("opencode.ai"))
             && uri.port().is_none_or(|port| port.as_u16() == 443)
             && ["/inference/go", "/zen/go"].into_iter().any(|prefix| {
                 uri.path()
@@ -125,10 +129,7 @@ impl QuotaMonitor {
     }
 
     pub fn snapshot_map(&self) -> HashMap<String, QuotaSnapshot> {
-        self.snapshots
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.snapshots.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn remove_upstream(&self, name: &str) {
@@ -164,20 +165,27 @@ impl QuotaMonitor {
     }
 
     /// Spawn a low-overhead background loop that polls due upstreams every 30 seconds.
-    pub fn spawn_background_loop(self: Arc<Self>) {
+    pub fn spawn_background_loop(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             // Brief startup delay so OAuth tokens and proxy configuration are fully initialized.
             tokio::time::sleep(Duration::from_secs(5)).await;
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut probes = tokio::task::JoinSet::new();
             loop {
-                interval.tick().await;
-                self.poll_due_upstreams().await;
+                tokio::select! {
+                    _ = interval.tick() => self.poll_due_upstreams(&mut probes),
+                    Some(result) = probes.join_next(), if !probes.is_empty() => {
+                        if let Err(err) = result {
+                            warn!(%err, "quota probe task failed");
+                        }
+                    }
+                }
             }
-        });
+        })
     }
 
-    async fn poll_due_upstreams(self: &Arc<Self>) {
+    fn poll_due_upstreams(self: &Arc<Self>, probes: &mut tokio::task::JoinSet<()>) {
         let Ok(upstreams) = self.db.list_upstreams() else {
             return;
         };
@@ -194,7 +202,7 @@ impl QuotaMonitor {
                 continue;
             }
             let monitor = Arc::clone(self);
-            tokio::spawn(async move {
+            probes.spawn(async move {
                 debug!(upstream = %cfg.name, "background quota poll");
                 monitor.refresh_upstream(&cfg).await;
             });
@@ -257,7 +265,7 @@ async fn probe_claude_code(
                 QuotaProbeKind::ClaudeCode,
                 e.to_string(),
                 fetched_at,
-            )
+            );
         }
     };
 
@@ -275,11 +283,7 @@ async fn probe_claude_code(
     }
 }
 
-async fn probe_codex(
-    engine: &ProxyEngine,
-    cfg: &UpstreamConfig,
-    fetched_at: i64,
-) -> QuotaSnapshot {
+async fn probe_codex(engine: &ProxyEngine, cfg: &UpstreamConfig, fetched_at: i64) -> QuotaSnapshot {
     let token = match get_oauth_access_token(engine, &cfg.id).await {
         Ok(t) => t,
         Err(e) => return error_snapshot(&cfg.name, QuotaProbeKind::Codex, e, fetched_at),
@@ -303,11 +307,15 @@ async fn probe_codex(
     }
     let req = match builder.body(Full::new(Bytes::new())) {
         Ok(r) => r,
-        Err(e) => return error_snapshot(&cfg.name, QuotaProbeKind::Codex, e.to_string(), fetched_at),
+        Err(e) => {
+            return error_snapshot(&cfg.name, QuotaProbeKind::Codex, e.to_string(), fetched_at);
+        }
     };
 
     match send_http_json(engine, cfg, req).await {
-        Ok((status, body)) if status.is_success() => parse_codex_usage(&cfg.name, &body, fetched_at),
+        Ok((status, body)) if status.is_success() => {
+            parse_codex_usage(&cfg.name, &body, fetched_at)
+        }
         Ok((status, body)) => error_snapshot(
             &cfg.name,
             QuotaProbeKind::Codex,
@@ -478,7 +486,11 @@ async fn probe_opencode_go(
     let UpstreamAuthConfig::ApiKey { keys, .. } = &cfg.auth else {
         return error("OpenCode Go 额度探测需要 API Key".into());
     };
-    let Some(api_key) = keys.iter().map(|key| key.trim()).find(|key| !key.is_empty()) else {
+    let Some(api_key) = keys
+        .iter()
+        .map(|key| key.trim())
+        .find(|key| !key.is_empty())
+    else {
         return error("请先配置 OpenCode Go API Key".into());
     };
     let Ok(mut authorization) = http::HeaderValue::from_str(&format!("Bearer {api_key}")) else {
@@ -492,9 +504,13 @@ async fn probe_opencode_go(
         .expect("the OpenCode Go usage URL and request headers are valid");
     let body = match send_http_json(engine, cfg, request).await {
         Ok((status, body)) if status.is_success() => body,
-        Ok((StatusCode::UNAUTHORIZED, _)) => return error("OpenCode Go API Key 无效（HTTP 401）".into()),
+        Ok((StatusCode::UNAUTHORIZED, _)) => {
+            return error("OpenCode Go API Key 无效（HTTP 401）".into());
+        }
         Ok((StatusCode::FORBIDDEN, _)) => {
-            return error("此 API Key 无权读取 Go 额度，请检查订阅与用量读取权限（HTTP 403）".into());
+            return error(
+                "此 API Key 无权读取 Go 额度，请检查订阅与用量读取权限（HTTP 403）".into(),
+            );
         }
         Ok((status, _)) => return error(format!("OpenCode Go 额度接口返回 HTTP {status}")),
         Err(err) => return error(err),
@@ -504,19 +520,25 @@ async fn probe_opencode_go(
         Ok(data) => data,
         Err(err) => return error(format!("OpenCode Go 额度响应格式无效: {err}")),
     };
-    let dimensions: Vec<_> = [("rolling", "5 小时"), ("weekly", "每周"), ("monthly", "每月")]
-        .into_iter()
-        .filter_map(|(key, label)| {
-            let window = data.get("usage")?.get(key)?;
-            let used_percent = window["percent"].as_f64().filter(|percent| (0.0..=100.0).contains(percent))?;
-            let resets_at = window["resetsAt"].as_str().and_then(parse_rfc3339_secs);
-            Some(QuotaDimension::WindowUtilization {
-                window: label.into(),
-                used_percent,
-                resets_at,
-            })
+    let dimensions: Vec<_> = [
+        ("rolling", "5 小时"),
+        ("weekly", "每周"),
+        ("monthly", "每月"),
+    ]
+    .into_iter()
+    .filter_map(|(key, label)| {
+        let window = data.get("usage")?.get(key)?;
+        let used_percent = window["percent"]
+            .as_f64()
+            .filter(|percent| (0.0..=100.0).contains(percent))?;
+        let resets_at = window["resetsAt"].as_str().and_then(parse_rfc3339_secs);
+        Some(QuotaDimension::WindowUtilization {
+            window: label.into(),
+            used_percent,
+            resets_at,
         })
-        .collect();
+    })
+    .collect();
     if dimensions.is_empty() {
         return error("OpenCode Go 未返回有效的额度窗口".into());
     }
@@ -574,7 +596,7 @@ async fn probe_custom_http(
                 QuotaProbeKind::CustomHttp,
                 e.to_string(),
                 fetched_at,
-            )
+            );
         }
     };
 
@@ -635,10 +657,13 @@ async fn send_http_json(
         .transpose()?;
     let timeout = Duration::from_secs(12);
 
-    let req = req.map(|b| match b.into_inner() {
-        Some(bytes) if !bytes.is_empty() => ProxyBody::full(bytes),
-        _ => ProxyBody::empty(),
-    }.into());
+    let req = req.map(|b| {
+        match b.into_inner() {
+            Some(bytes) if !bytes.is_empty() => ProxyBody::full(bytes),
+            _ => ProxyBody::empty(),
+        }
+        .into()
+    });
     let pool = PoolConfig::default();
 
     let resp = if let Some(resolved) = proxy {
@@ -705,12 +730,12 @@ fn status_from_dimensions(dims: &[QuotaDimension]) -> QuotaStatus {
                 if let Some(rem) = remaining {
                     if *rem <= 0.0 {
                         exhausted = true;
-                    } else if let Some(tot) = total {
-                        if *tot > 0.0 {
-                            let pct = ((tot - rem) / tot) * 100.0;
-                            if pct > max_pct {
-                                max_pct = pct;
-                            }
+                    } else if let Some(tot) = total
+                        && *tot > 0.0
+                    {
+                        let pct = ((tot - rem) / tot) * 100.0;
+                        if pct > max_pct {
+                            max_pct = pct;
                         }
                     }
                 }
@@ -735,7 +760,7 @@ pub fn parse_claude_usage(upstream: &str, body: &str, fetched_at: i64) -> QuotaS
                 QuotaProbeKind::ClaudeCode,
                 format!("invalid JSON: {e}"),
                 fetched_at,
-            )
+            );
         }
     };
 
@@ -746,36 +771,36 @@ pub fn parse_claude_usage(upstream: &str, body: &str, fetched_at: i64) -> QuotaS
         ("seven_day_sonnet", "7d_sonnet"),
         ("seven_day_opus", "7d_opus"),
     ] {
-        if let Some(obj) = val.get(field).and_then(|v| v.as_object()) {
-            if let Some(util) = obj.get("utilization").and_then(|v| v.as_f64()) {
-                let resets_at = obj
-                    .get("resets_at")
-                    .and_then(|v| v.as_str())
-                    .and_then(parse_rfc3339_secs);
-                dimensions.push(QuotaDimension::WindowUtilization {
-                    window: label.to_string(),
-                    used_percent: util,
-                    resets_at,
-                });
-            }
+        if let Some(obj) = val.get(field).and_then(|v| v.as_object())
+            && let Some(util) = obj.get("utilization").and_then(|v| v.as_f64())
+        {
+            let resets_at = obj
+                .get("resets_at")
+                .and_then(|v| v.as_str())
+                .and_then(parse_rfc3339_secs);
+            dimensions.push(QuotaDimension::WindowUtilization {
+                window: label.to_string(),
+                used_percent: util,
+                resets_at,
+            });
         }
     }
 
-    if let Some(extra) = val.get("extra_usage").and_then(|v| v.as_object()) {
-        if extra.get("is_enabled").and_then(|v| v.as_bool()) == Some(true) {
-            let total = extra.get("monthly_limit").and_then(|v| v.as_f64());
-            let used = extra.get("used_credits").and_then(|v| v.as_f64());
-            let remaining = match (total, used) {
-                (Some(t), Some(u)) => Some((t - u).max(0.0)),
-                _ => None,
-            };
-            dimensions.push(QuotaDimension::Monetary {
-                currency: "USD".to_string(),
-                remaining,
-                used,
-                total,
-            });
-        }
+    if let Some(extra) = val.get("extra_usage").and_then(|v| v.as_object())
+        && extra.get("is_enabled").and_then(|v| v.as_bool()) == Some(true)
+    {
+        let total = extra.get("monthly_limit").and_then(|v| v.as_f64());
+        let used = extra.get("used_credits").and_then(|v| v.as_f64());
+        let remaining = match (total, used) {
+            (Some(t), Some(u)) => Some((t - u).max(0.0)),
+            _ => None,
+        };
+        dimensions.push(QuotaDimension::Monetary {
+            currency: "USD".to_string(),
+            remaining,
+            used,
+            total,
+        });
     }
 
     let status = status_from_dimensions(&dimensions);
@@ -800,7 +825,7 @@ pub fn parse_codex_usage(upstream: &str, body: &str, fetched_at: i64) -> QuotaSn
                 QuotaProbeKind::Codex,
                 format!("invalid JSON: {e}"),
                 fetched_at,
-            )
+            );
         }
     };
 
@@ -812,45 +837,42 @@ pub fn parse_codex_usage(upstream: &str, body: &str, fetched_at: i64) -> QuotaSn
 
     if let Some(rl) = val.get("rate_limit").and_then(|v| v.as_object()) {
         for key in ["primary_window", "secondary_window"] {
-            if let Some(w) = rl.get(key).and_then(|v| v.as_object()) {
-                if let Some(used_percent) = w.get("used_percent").and_then(|v| v.as_f64()) {
-                    let window_secs = w
-                        .get("limit_window_seconds")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let window = format_window_label(window_secs, key);
-                    let resets_at = w
-                        .get("reset_at")
+            if let Some(w) = rl.get(key).and_then(|v| v.as_object())
+                && let Some(used_percent) = w.get("used_percent").and_then(|v| v.as_f64())
+            {
+                let window_secs = w
+                    .get("limit_window_seconds")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let window = format_window_label(window_secs, key);
+                let resets_at = w.get("reset_at").and_then(|v| v.as_i64()).or_else(|| {
+                    w.get("reset_after_seconds")
                         .and_then(|v| v.as_i64())
-                        .or_else(|| {
-                            w.get("reset_after_seconds")
-                                .and_then(|v| v.as_i64())
-                                .map(|after| fetched_at + after)
-                        });
-                    dimensions.push(QuotaDimension::WindowUtilization {
-                        window,
-                        used_percent,
-                        resets_at,
-                    });
-                }
+                        .map(|after| fetched_at + after)
+                });
+                dimensions.push(QuotaDimension::WindowUtilization {
+                    window,
+                    used_percent,
+                    resets_at,
+                });
             }
         }
     }
 
-    if let Some(credits) = val.get("credits").and_then(|v| v.as_object()) {
-        if credits.get("has_credits").and_then(|v| v.as_bool()) == Some(true) {
-            let remaining = credits.get("balance").and_then(|v| {
-                v.as_f64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+    if let Some(credits) = val.get("credits").and_then(|v| v.as_object())
+        && credits.get("has_credits").and_then(|v| v.as_bool()) == Some(true)
+    {
+        let remaining = credits.get("balance").and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+        });
+        if remaining.is_some() {
+            dimensions.push(QuotaDimension::Monetary {
+                currency: "USD".to_string(),
+                remaining,
+                used: None,
+                total: None,
             });
-            if remaining.is_some() {
-                dimensions.push(QuotaDimension::Monetary {
-                    currency: "USD".to_string(),
-                    remaining,
-                    used: None,
-                    total: None,
-                });
-            }
         }
     }
 
@@ -990,9 +1012,9 @@ fn antigravity_usage(
     let mut dimensions = summary.map(antigravity_quota_windows).unwrap_or_default();
     if dimensions.is_empty() {
         dimensions.extend(
-            models
-                .iter()
-                .filter_map(|(id, info)| antigravity_window(id.to_string(), info.get("quotaInfo")?)),
+            models.iter().filter_map(|(id, info)| {
+                antigravity_window(id.to_string(), info.get("quotaInfo")?)
+            }),
         );
     }
 
@@ -1022,7 +1044,7 @@ pub fn parse_custom_http_usage(
                 QuotaProbeKind::CustomHttp,
                 format!("invalid JSON: {e}"),
                 fetched_at,
-            )
+            );
         }
     };
     let scale = q.scale.unwrap_or(1.0);
@@ -1082,11 +1104,11 @@ fn format_window_label(secs: u64, fallback: &str) -> String {
     if secs == 0 {
         return fallback.to_string();
     }
-    if secs % 86400 == 0 {
+    if secs.is_multiple_of(86400) {
         format!("{}d", secs / 86400)
-    } else if secs % 3600 == 0 {
+    } else if secs.is_multiple_of(3600) {
         format!("{}h", secs / 3600)
-    } else if secs % 60 == 0 {
+    } else if secs.is_multiple_of(60) {
         format!("{}m", secs / 60)
     } else {
         format!("{secs}s")
@@ -1134,15 +1156,9 @@ pub fn parse_rfc3339_secs(s: &str) -> Option<i64> {
     let sign = if tz.starts_with('-') { -1 } else { 1 };
     let tz_digits = &tz[1..];
     let (oh, om): (i64, i64) = if tz_digits.len() >= 5 && tz_digits.as_bytes()[2] == b':' {
-        (
-            tz_digits[0..2].parse().ok()?,
-            tz_digits[3..5].parse().ok()?,
-        )
+        (tz_digits[0..2].parse().ok()?, tz_digits[3..5].parse().ok()?)
     } else if tz_digits.len() >= 4 {
-        (
-            tz_digits[0..2].parse().ok()?,
-            tz_digits[2..4].parse().ok()?,
-        )
+        (tz_digits[0..2].parse().ok()?, tz_digits[2..4].parse().ok()?)
     } else {
         return None;
     };
@@ -1265,22 +1281,35 @@ mod tests {
             snap.available_models,
             ["claude-sonnet-4-5", "gemini-2.5-pro"]
         );
-        let display: Vec<_> = snap.dimensions.iter().map(|dimension| match dimension {
-            QuotaDimension::WindowUtilization { window, used_percent, .. } => {
-                (window.as_str(), used_percent.round() as i64)
+        let display: Vec<_> = snap
+            .dimensions
+            .iter()
+            .map(|dimension| match dimension {
+                QuotaDimension::WindowUtilization {
+                    window,
+                    used_percent,
+                    ..
+                } => (window.as_str(), used_percent.round() as i64),
+                _ => panic!("expected window utilization"),
+            })
+            .collect();
+        assert_eq!(
+            display,
+            [
+                ("Gemini · 每周", 26),
+                ("Gemini · 5h", 41),
+                ("Claude/GPT · 每周", 0),
+                ("Claude/GPT · 5h", 0),
+                ("Gemini 4 Argon · 每周", 0),
+            ]
+        );
+        assert!(matches!(
+            snap.dimensions[0],
+            QuotaDimension::WindowUtilization {
+                resets_at: Some(_),
+                ..
             }
-            _ => panic!("expected window utilization"),
-        }).collect();
-        assert_eq!(display, [
-            ("Gemini · 每周", 26),
-            ("Gemini · 5h", 41),
-            ("Claude/GPT · 每周", 0),
-            ("Claude/GPT · 5h", 0),
-            ("Gemini 4 Argon · 每周", 0),
-        ]);
-        assert!(matches!(snap.dimensions[0], QuotaDimension::WindowUtilization {
-            resets_at: Some(_), ..
-        }));
+        ));
         let fallback = antigravity_usage("ag-main", None, Some(&catalog), 1700000000);
         assert!(matches!(&fallback.dimensions[..], [
             QuotaDimension::WindowUtilization { window, used_percent, .. }

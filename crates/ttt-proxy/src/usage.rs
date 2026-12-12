@@ -70,10 +70,14 @@ impl UsageAccumulator {
                 .saturating_add(self.usage.cache_write_tokens);
         } else {
             self.usage.input_tokens = self.base_input_tokens;
-            self.usage.cache_read_tokens = self.usage.cache_read_tokens.min(self.usage.input_tokens);
+            self.usage.cache_read_tokens =
+                self.usage.cache_read_tokens.min(self.usage.input_tokens);
         }
 
-        let io_sum = self.usage.input_tokens.saturating_add(self.usage.output_tokens);
+        let io_sum = self
+            .usage
+            .input_tokens
+            .saturating_add(self.usage.output_tokens);
         if (self.usage.total_tokens == 0 && io_sum > 0)
             || (self.is_anthropic_additive && self.usage.total_tokens < io_sum)
         {
@@ -95,7 +99,10 @@ impl UsageAccumulator {
             return;
         };
         let trimmed = line_str.trim();
-        let json_str = trimmed.strip_prefix("data:").map(str::trim).unwrap_or(trimmed);
+        let json_str = trimmed
+            .strip_prefix("data:")
+            .map(str::trim)
+            .unwrap_or(trimmed);
         if json_str.is_empty() || json_str == "[DONE]" {
             return;
         }

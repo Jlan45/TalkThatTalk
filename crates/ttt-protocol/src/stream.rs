@@ -224,7 +224,8 @@ impl SseTranslator {
                     "content_block_delta" => {
                         let delta = &v["delta"];
                         if delta["type"].as_str() == Some("input_json_delta") {
-                            if let Some((index, has_arguments)) = v["index"].as_u64().and_then(|i| tool_blocks.get_mut(&i))
+                            if let Some((index, has_arguments)) =
+                                v["index"].as_u64().and_then(|i| tool_blocks.get_mut(&i))
                                 && let Some(arguments) = delta["partial_json"].as_str()
                             {
                                 *has_arguments |= !arguments.is_empty();
@@ -237,7 +238,8 @@ impl SseTranslator {
                         }
                     }
                     "content_block_stop" => {
-                        if let Some((index, has_arguments)) = v["index"].as_u64().and_then(|i| tool_blocks.get_mut(&i))
+                        if let Some((index, has_arguments)) =
+                            v["index"].as_u64().and_then(|i| tool_blocks.get_mut(&i))
                             && !*has_arguments
                         {
                             *has_arguments = true;
@@ -325,179 +327,141 @@ impl SseTranslator {
                 tool_call_index,
                 tools_by_item,
                 tools_by_output,
-            } => {
-                match event_type {
-                    "response.created" => {
-                        if let Some(id) = v.pointer("/response/id").and_then(Value::as_str) {
-                            *resp_id = id.to_string();
-                        }
-                        if let Some(m) = v.pointer("/response/model").and_then(Value::as_str)
-                            && !m.is_empty()
-                        {
-                            *model = m.to_string();
-                        }
-                        if !*sent_role {
-                            *sent_role = true;
-                            let chunk = json!({
-                                "id": resp_id,
-                                "object": "chat.completion.chunk",
-                                "created": 0,
-                                "model": model,
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": { "role": "assistant", "content": "" },
-                                    "finish_reason": Value::Null,
-                                }]
-                            });
-                            out.push_back(sse_data_bytes(&chunk));
-                        }
+            } => match event_type {
+                "response.created" => {
+                    if let Some(id) = v.pointer("/response/id").and_then(Value::as_str) {
+                        *resp_id = id.to_string();
                     }
-                    "response.output_text.delta" => {
-                        if !*sent_role {
-                            *sent_role = true;
-                            let role_chunk = json!({
-                                "id": resp_id,
-                                "object": "chat.completion.chunk",
-                                "created": 0,
-                                "model": model,
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": { "role": "assistant" },
-                                    "finish_reason": Value::Null,
-                                }]
-                            });
-                            out.push_back(sse_data_bytes(&role_chunk));
-                        }
-                        if let Some(delta) = v.get("delta").and_then(Value::as_str) {
-                            let chunk = json!({
-                                "id": resp_id,
-                                "object": "chat.completion.chunk",
-                                "created": 0,
-                                "model": model,
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": { "content": delta },
-                                    "finish_reason": Value::Null,
-                                }]
-                            });
-                            out.push_back(sse_data_bytes(&chunk));
-                        }
+                    if let Some(m) = v.pointer("/response/model").and_then(Value::as_str)
+                        && !m.is_empty()
+                    {
+                        *model = m.to_string();
                     }
-                    "response.reasoning_summary_text.delta" => {
-                        if let Some(delta) = v.get("delta").and_then(Value::as_str) {
-                            let chunk = json!({
-                                "id": resp_id,
-                                "object": "chat.completion.chunk",
-                                "created": 0,
-                                "model": model,
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": { "reasoning_content": delta },
-                                    "finish_reason": Value::Null,
-                                }]
-                            });
-                            out.push_back(sse_data_bytes(&chunk));
-                        }
+                    if !*sent_role {
+                        *sent_role = true;
+                        let chunk = json!({
+                            "id": resp_id,
+                            "object": "chat.completion.chunk",
+                            "created": 0,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "role": "assistant", "content": "" },
+                                "finish_reason": Value::Null,
+                            }]
+                        });
+                        out.push_back(sse_data_bytes(&chunk));
                     }
-                    "response.output_item.added" => {
-                        if v.pointer("/item/type").and_then(Value::as_str) == Some("function_call") {
-                            let idx = *tool_call_index;
-                            *tool_call_index += 1;
-                            if let Some(item) = v.pointer("/item/id").and_then(Value::as_str) {
-                                tools_by_item.insert(item.to_owned(), idx);
-                            }
-                            if let Some(index) = v.get("output_index").and_then(Value::as_u64) {
-                                tools_by_output.insert(index, idx);
-                            }
-                            let call_id = v
-                                .pointer("/item/call_id")
-                                .or_else(|| v.pointer("/item/id"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("call_0");
-                            let name = v
-                                .pointer("/item/name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let arguments = v
-                                .pointer("/item/arguments")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let chunk = json!({
-                                "id": resp_id,
-                                "object": "chat.completion.chunk",
-                                "created": 0,
-                                "model": model,
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": {
-                                        "tool_calls": [{
-                                            "index": idx,
-                                            "id": call_id,
-                                            "type": "function",
-                                            "function": { "name": name, "arguments": arguments }
-                                        }]
-                                    },
-                                    "finish_reason": Value::Null,
-                                }]
-                            });
-                            out.push_back(sse_data_bytes(&chunk));
-                        }
+                }
+                "response.output_text.delta" => {
+                    if !*sent_role {
+                        *sent_role = true;
+                        let role_chunk = json!({
+                            "id": resp_id,
+                            "object": "chat.completion.chunk",
+                            "created": 0,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "role": "assistant" },
+                                "finish_reason": Value::Null,
+                            }]
+                        });
+                        out.push_back(sse_data_bytes(&role_chunk));
                     }
-                    "response.function_call_arguments.delta" => {
-                        let item = v.get("item_id").and_then(Value::as_str);
-                        let output = v.get("output_index").and_then(Value::as_u64);
-                        let index = item
-                            .and_then(|item| tools_by_item.get(item))
-                            .or_else(|| output.and_then(|index| tools_by_output.get(&index)))
-                            .copied()
-                            .or_else(|| {
-                                (item.is_none() && output.is_none() && *tool_call_index == 1)
-                                    .then_some(0)
-                            });
-                        if let Some(delta) = v.get("delta").and_then(Value::as_str) {
-                            let Some(idx) = index else {
-                                self.fail(
-                                    "Upstream tool arguments did not identify a known tool call",
-                                    out,
-                                );
-                                return;
-                            };
-                            let chunk = json!({
-                                "id": resp_id,
-                                "object": "chat.completion.chunk",
-                                "created": 0,
-                                "model": model,
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": {
-                                        "tool_calls": [{
-                                            "index": idx,
-                                            "function": { "arguments": delta }
-                                        }]
-                                    },
-                                    "finish_reason": Value::Null,
-                                }]
-                            });
-                            out.push_back(sse_data_bytes(&chunk));
-                        }
+                    if let Some(delta) = v.get("delta").and_then(Value::as_str) {
+                        let chunk = json!({
+                            "id": resp_id,
+                            "object": "chat.completion.chunk",
+                            "created": 0,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": delta },
+                                "finish_reason": Value::Null,
+                            }]
+                        });
+                        out.push_back(sse_data_bytes(&chunk));
                     }
-                    "response.completed" => {
-                        let input_tokens = v
-                            .pointer("/response/usage/input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let output_tokens = v
-                            .pointer("/response/usage/output_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let total_tokens = v
-                            .pointer("/response/usage/total_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(input_tokens + output_tokens);
-                        let finish_reason = if *tool_call_index > 0 {
-                            "tool_calls"
-                        } else {
-                            "stop"
+                }
+                "response.reasoning_summary_text.delta" => {
+                    if let Some(delta) = v.get("delta").and_then(Value::as_str) {
+                        let chunk = json!({
+                            "id": resp_id,
+                            "object": "chat.completion.chunk",
+                            "created": 0,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "reasoning_content": delta },
+                                "finish_reason": Value::Null,
+                            }]
+                        });
+                        out.push_back(sse_data_bytes(&chunk));
+                    }
+                }
+                "response.output_item.added" => {
+                    if v.pointer("/item/type").and_then(Value::as_str) == Some("function_call") {
+                        let idx = *tool_call_index;
+                        *tool_call_index += 1;
+                        if let Some(item) = v.pointer("/item/id").and_then(Value::as_str) {
+                            tools_by_item.insert(item.to_owned(), idx);
+                        }
+                        if let Some(index) = v.get("output_index").and_then(Value::as_u64) {
+                            tools_by_output.insert(index, idx);
+                        }
+                        let call_id = v
+                            .pointer("/item/call_id")
+                            .or_else(|| v.pointer("/item/id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("call_0");
+                        let name = v
+                            .pointer("/item/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let arguments = v
+                            .pointer("/item/arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let chunk = json!({
+                            "id": resp_id,
+                            "object": "chat.completion.chunk",
+                            "created": 0,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": idx,
+                                        "id": call_id,
+                                        "type": "function",
+                                        "function": { "name": name, "arguments": arguments }
+                                    }]
+                                },
+                                "finish_reason": Value::Null,
+                            }]
+                        });
+                        out.push_back(sse_data_bytes(&chunk));
+                    }
+                }
+                "response.function_call_arguments.delta" => {
+                    let item = v.get("item_id").and_then(Value::as_str);
+                    let output = v.get("output_index").and_then(Value::as_u64);
+                    let index = item
+                        .and_then(|item| tools_by_item.get(item))
+                        .or_else(|| output.and_then(|index| tools_by_output.get(&index)))
+                        .copied()
+                        .or_else(|| {
+                            (item.is_none() && output.is_none() && *tool_call_index == 1)
+                                .then_some(0)
+                        });
+                    if let Some(delta) = v.get("delta").and_then(Value::as_str) {
+                        let Some(idx) = index else {
+                            self.fail(
+                                "Upstream tool arguments did not identify a known tool call",
+                                out,
+                            );
+                            return;
                         };
                         let chunk = json!({
                             "id": resp_id,
@@ -506,24 +470,60 @@ impl SseTranslator {
                             "model": model,
                             "choices": [{
                                 "index": 0,
-                                "delta": {},
-                                "finish_reason": finish_reason,
-                            }],
-                            "usage": {
-                                "prompt_tokens": input_tokens,
-                                "completion_tokens": output_tokens,
-                                "total_tokens": total_tokens,
-                            }
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": idx,
+                                        "function": { "arguments": delta }
+                                    }]
+                                },
+                                "finish_reason": Value::Null,
+                            }]
                         });
                         out.push_back(sse_data_bytes(&chunk));
-                        if !*sent_done {
-                            *sent_done = true;
-                            out.push_back(Bytes::from_static(b"data: [DONE]\n\n"));
-                        }
                     }
-                    _ => {}
                 }
-            }
+                "response.completed" => {
+                    let input_tokens = v
+                        .pointer("/response/usage/input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let output_tokens = v
+                        .pointer("/response/usage/output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let total_tokens = v
+                        .pointer("/response/usage/total_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(input_tokens + output_tokens);
+                    let finish_reason = if *tool_call_index > 0 {
+                        "tool_calls"
+                    } else {
+                        "stop"
+                    };
+                    let chunk = json!({
+                        "id": resp_id,
+                        "object": "chat.completion.chunk",
+                        "created": 0,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": finish_reason,
+                        }],
+                        "usage": {
+                            "prompt_tokens": input_tokens,
+                            "completion_tokens": output_tokens,
+                            "total_tokens": total_tokens,
+                        }
+                    });
+                    out.push_back(sse_data_bytes(&chunk));
+                    if !*sent_done {
+                        *sent_done = true;
+                        out.push_back(Bytes::from_static(b"data: [DONE]\n\n"));
+                    }
+                }
+                _ => {}
+            },
 
             Self::ResponsesToAnthropic(state) => state.responses_event(event_type, &v, out),
         }
@@ -707,13 +707,18 @@ mod tests {
         let mut decoder = SseDecoder::default();
         let mut out = VecDeque::new();
         for chunk in wire.as_bytes().chunks(7) {
-            decoder.push(chunk, |event, payload| translator.on_event(event, payload, &mut out));
+            decoder.push(chunk, |event, payload| {
+                translator.on_event(event, payload, &mut out)
+            });
         }
         translator.finish(&mut out);
         out.into_iter()
             .filter_map(|chunk| {
                 let chunk = std::str::from_utf8(&chunk).unwrap();
-                let payload = chunk.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+                let payload = chunk
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap();
                 (payload != "[DONE]").then(|| serde_json::from_str(payload).unwrap())
             })
             .collect()
@@ -724,7 +729,10 @@ mod tests {
         let partial = "data: {\"type\":\"content_block_delta\",\ndata: \"delta\":{\"text\":\"保留正文\"}}\n\n";
         for (tail, message) in [
             ("", "Upstream stream ended without a completion event"),
-            ("event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n", "overloaded"),
+            (
+                "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n",
+                "overloaded",
+            ),
         ] {
             let mut translator = SseTranslator::anthropic_to_openai("claude".into());
             let out = translate(&mut translator, &format!("{partial}{tail}"));

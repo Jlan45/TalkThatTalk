@@ -69,13 +69,11 @@ pub async fn run_auth_login(
                 "upstream '{upstream_name}' missing oauth token_url"
             ))
         })?;
-    let client_id = client_id
-        .as_deref()
-        .ok_or_else(|| {
-            GatewayError::Config(format!(
-                "upstream '{upstream_name}' missing oauth client_id"
-            ))
-        })?;
+    let client_id = client_id.as_deref().ok_or_else(|| {
+        GatewayError::Config(format!(
+            "upstream '{upstream_name}' missing oauth client_id"
+        ))
+    })?;
     let resolved_scopes: Vec<String> = if scopes.is_empty() {
         defaults
             .map(|d| d.scopes.iter().map(|s| (*s).to_string()).collect())
@@ -142,20 +140,19 @@ pub async fn run_auth_login(
         println!("Preset:    {:?} (token wire format: {:?})", preset, format);
         println!("Open this URL in your browser:\n\n  {auth_url}\n");
 
-        let code = if !force_manual
-            && let Some(local_addr) = parse_local_callback_addr(redirect_uri)
-        {
-            println!("Listening for OAuth callback on http://{local_addr} ...");
-            wait_for_local_callback(local_addr, &state).await?
-        } else {
-            print!("Paste the callback URL or code#state here: ");
-            let _ = io::stdout().flush();
-            let mut input = String::new();
-            io::stdin()
-                .read_line(&mut input)
-                .map_err(|e| GatewayError::Auth(format!("failed to read stdin: {e}")))?;
-            parse_authorization_input(&input, &state)?
-        };
+        let code =
+            if !force_manual && let Some(local_addr) = parse_local_callback_addr(redirect_uri) {
+                println!("Listening for OAuth callback on http://{local_addr} ...");
+                wait_for_local_callback(local_addr, &state).await?
+            } else {
+                print!("Paste the callback URL or code#state here: ");
+                let _ = io::stdout().flush();
+                let mut input = String::new();
+                io::stdin()
+                    .read_line(&mut input)
+                    .map_err(|e| GatewayError::Auth(format!("failed to read stdin: {e}")))?;
+                parse_authorization_input(&input, &state)?
+            };
 
         // Claude Code token endpoints expect `state` alongside `code` in JSON payload.
         let state_param = match preset {
@@ -180,14 +177,13 @@ pub async fn run_auth_login(
     let record = client.complete_login(upstream, token).await?;
     let has_refresh = record.refresh_token.is_some();
     let expires_at = record.expires_at;
-    let project_id_pending = *preset == Some(OAuthPreset::Antigravity)
-        && record.antigravity_project_id().is_none();
+    let project_id_pending =
+        *preset == Some(OAuthPreset::Antigravity) && record.antigravity_project_id().is_none();
     TokenStore::put(&db, &acct_id, record)?;
 
     println!(
         "Successfully authenticated '{upstream_name}' (account_id='{acct_id}', refresh_token={}, expires_at={:?}).",
-        has_refresh,
-        expires_at
+        has_refresh, expires_at
     );
     if project_id_pending {
         println!("Antigravity Project ID 尚未发现，模型请求会重新查询。");
@@ -218,9 +214,12 @@ pub fn run_auth_status(cfg: &GatewayConfig) -> Result<(), GatewayError> {
             let acct = up.oauth_storage_key();
             let fmt = UpstreamAuthConfig::effective_token_format(*preset, *token_request_format);
             let rec = stored.get(&acct);
-            let has_token = rec
-                .map(|r| !r.access_token.is_empty())
-                .unwrap_or_else(|| access_token.as_deref().map(|s| !s.is_empty()).unwrap_or(false));
+            let has_token = rec.map(|r| !r.access_token.is_empty()).unwrap_or_else(|| {
+                access_token
+                    .as_deref()
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false)
+            });
             let has_refresh = rec
                 .and_then(|r| r.refresh_token.as_ref())
                 .or(refresh_token.as_ref())

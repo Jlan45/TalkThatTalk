@@ -742,11 +742,12 @@
           </div>
         </div>
 
-        <h3>四级优先级分桶（Exact 池整体优先于 Wildcard 池）</h3>
+        <h3>候选顺序（健康渠道优先，同健康状态下精确匹配优先）</h3>
+        <p>基础顺序为健康精确、健康通配、降级精确、降级通配。每组先原生再转换。下列四类分别适用于精确池和通配池。故障切换粘性和显式渠道偏好可能调整最终顺序。</p>
         <div class="grid-4" style="margin-top:10px;">
           <div class="card" style="border-top: 2px solid var(--emerald);">
             <div class="card-title">Bucket 1</div>
-            <p><strong>健康 + 原生协议</strong><br/>未冷却、Quota 正常，零拷贝透传</p>
+            <p><strong>健康 + 原生协议</strong><br/>未冷却、Quota 正常，原生转发</p>
           </div>
           <div class="card" style="border-top: 2px solid var(--cyan);">
             <div class="card-title">Bucket 2</div>
@@ -814,7 +815,7 @@
           <div class="card">
             <div class="card-title"><span class="badge badge-amber">熔断与重试</span> 5xx 退避 &amp; Quota 联动</div>
             <p>
-              <code>max_attempts</code> 取候选池最大 <code>max_retries + 1</code>，不再被首节点 0 重试锁死；连续 <code>502/503/504</code> 或连接错误触发指数退避短冷却（<code>3s→6s→12s→...→60s</code>），成功即清零；联动 <code>QuotaStatus::Exhausted</code> 自动降级。
+              <code>max_attempts</code> 取候选池最大 <code>max_retries + 1</code> 与候选总数中的较小值。可重放请求在响应头超时或可重试错误时切换渠道，OAuth 401 刷新单独处理。多 Key 渠道遇到 429 时先冷却对应 Key，全部冷却才降级渠道。连续 <code>502/503/504</code> 或连接错误触发指数退避短冷却（<code>3s→6s→12s→...→60s</code>），成功即清零；联动 <code>QuotaStatus::Exhausted</code> 自动降级。
             </p>
           </div>
         </div>

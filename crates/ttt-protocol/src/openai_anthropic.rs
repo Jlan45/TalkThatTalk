@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use ttt_core::GatewayError;
 
 use crate::TranslatedRequest;
@@ -17,7 +17,11 @@ pub fn openai_to_anthropic_request(
 
     let model = model_override
         .map(ToOwned::to_owned)
-        .or_else(|| obj.get("model").and_then(Value::as_str).map(ToOwned::to_owned))
+        .or_else(|| {
+            obj.get("model")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
         .unwrap_or_default();
 
     let mut system_parts: Vec<String> = Vec::new();
@@ -263,7 +267,11 @@ pub fn anthropic_to_openai_request(
 
     let model = model_override
         .map(ToOwned::to_owned)
-        .or_else(|| obj.get("model").and_then(Value::as_str).map(ToOwned::to_owned))
+        .or_else(|| {
+            obj.get("model")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
         .unwrap_or_default();
     let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
 

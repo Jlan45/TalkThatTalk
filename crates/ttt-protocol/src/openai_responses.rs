@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use ttt_core::GatewayError;
 
 use crate::TranslatedRequest;
@@ -30,7 +30,11 @@ pub fn openai_to_responses_request_with_session(
 
     let model = model_override
         .map(ToOwned::to_owned)
-        .or_else(|| req.get("model").and_then(Value::as_str).map(ToOwned::to_owned))
+        .or_else(|| {
+            req.get("model")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
         .unwrap_or_else(|| "gpt-5-codex".to_string());
 
     let is_stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -203,7 +207,11 @@ pub fn anthropic_to_responses_request_with_session(
 
     let model = model_override
         .map(ToOwned::to_owned)
-        .or_else(|| req.get("model").and_then(Value::as_str).map(ToOwned::to_owned))
+        .or_else(|| {
+            req.get("model")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
         .unwrap_or_else(|| "gpt-5-codex".to_string());
 
     let is_stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -307,8 +315,8 @@ pub fn anthropic_to_responses_request_with_session(
                 uid
             }
         });
-    let cache_key = claude_session
-        .or_else(|| session_hint.map(str::trim).filter(|s| !s.is_empty()));
+    let cache_key =
+        claude_session.or_else(|| session_hint.map(str::trim).filter(|s| !s.is_empty()));
     if let Some(key) = cache_key {
         out["prompt_cache_key"] = Value::String(key.to_string());
     }
@@ -326,7 +334,10 @@ pub fn anthropic_to_responses_request_with_session(
 }
 
 /// Translate a non-streaming OpenAI Responses API JSON response into an OpenAI Chat Completions JSON response.
-pub fn responses_to_openai_response(raw_body: &[u8], fallback_model: &str) -> Result<Bytes, GatewayError> {
+pub fn responses_to_openai_response(
+    raw_body: &[u8],
+    fallback_model: &str,
+) -> Result<Bytes, GatewayError> {
     let resp = parse_responses_payload(raw_body)?;
 
     let id = resp
@@ -390,7 +401,10 @@ pub fn responses_to_openai_response(raw_body: &[u8], fallback_model: &str) -> Re
 }
 
 /// Translate a non-streaming OpenAI Responses API JSON response into an Anthropic Messages JSON response.
-pub fn responses_to_anthropic_response(raw_body: &[u8], fallback_model: &str) -> Result<Bytes, GatewayError> {
+pub fn responses_to_anthropic_response(
+    raw_body: &[u8],
+    fallback_model: &str,
+) -> Result<Bytes, GatewayError> {
     let resp = parse_responses_payload(raw_body)?;
 
     let id = resp.get("id").and_then(Value::as_str).unwrap_or("msg_ttt");
@@ -406,7 +420,10 @@ pub fn responses_to_anthropic_response(raw_body: &[u8], fallback_model: &str) ->
     }
     for tc in &tool_calls {
         let tc_id = tc.get("id").and_then(Value::as_str).unwrap_or("toolu_0");
-        let name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
+        let name = tc
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let args_str = tc
             .pointer("/function/arguments")
             .and_then(Value::as_str)
@@ -536,7 +553,10 @@ fn extract_responses_output(resp: &Value) -> (String, Vec<Value>) {
                         .and_then(Value::as_str)
                         .unwrap_or("call_0");
                     let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-                    let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or("{}");
+                    let arguments = item
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or("{}");
                     tool_calls.push(json!({
                         "id": call_id,
                         "type": "function",
@@ -561,11 +581,7 @@ fn extract_text_content(val: Option<&Value>) -> String {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(arr)) => arr
             .iter()
-            .filter_map(|p| {
-                p.get("text")
-                    .and_then(Value::as_str)
-                    .or_else(|| p.as_str())
-            })
+            .filter_map(|p| p.get("text").and_then(Value::as_str).or_else(|| p.as_str()))
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),

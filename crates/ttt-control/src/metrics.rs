@@ -4,10 +4,12 @@ use std::sync::{Mutex, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use ttt_core::{GatewayError, RequestId, StreamFailure};
+#[cfg(test)]
+use ttt_core::GatewayError;
+use ttt_core::{RequestId, StreamFailure};
 use ttt_proxy::TokenUsage;
 
-const MAX_RECENT_LOGS: usize = 100;
+pub(crate) const MAX_RECENT_LOGS: usize = 100;
 const MAX_ACTIVE_REQUESTS: usize = 100;
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,7 +41,7 @@ pub struct RequestLogEntry {
     pub has_payload: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
 pub struct UpstreamStats {
     pub name: String,
     pub requests: u64,
@@ -104,8 +106,8 @@ struct PendingMeta {
     is_stream: Option<bool>,
 }
 
-#[derive(Default)]
-struct RequestTotals {
+#[derive(Default, Serialize, serde::Deserialize)]
+pub(crate) struct RequestTotals {
     total_requests: u64,
     success_requests: u64,
     error_requests: u64,
@@ -123,7 +125,7 @@ struct RequestTotals {
 }
 
 impl RequestTotals {
-    fn record(&mut self, entry: &RequestLogEntry) {
+    pub(crate) fn record(&mut self, entry: &RequestLogEntry) {
         self.total_requests += 1;
         if (200..400).contains(&entry.status) && entry.stream_failure.is_none() {
             self.success_requests += 1;
@@ -147,9 +149,7 @@ impl RequestTotals {
             .clone()
             .unwrap_or_else(|| entry.upstream.clone());
         let upstream = self.by_upstream.entry(key).or_default();
-        if upstream.name.is_empty() {
-            upstream.name.clone_from(&entry.upstream);
-        }
+        upstream.name.clone_from(&entry.upstream);
         upstream.requests += 1;
         upstream.errors += u64::from(entry.status >= 400 || entry.stream_failure.is_some());
         upstream.input_tokens += entry.input_tokens;
@@ -300,33 +300,24 @@ impl MetricsStore {
         ActiveRequestsSnapshot { total, requests }
     }
 
-    /// Rebuild totals from persisted logs in newest-first order, keeping only recent rows in memory.
-    pub(crate) fn restore_logs(
-        &self,
-        entries: impl Iterator<Item = Result<RequestLogEntry, GatewayError>>,
-    ) -> Result<u64, GatewayError> {
-        let mut totals = RequestTotals::default();
-        let mut recent = VecDeque::with_capacity(MAX_RECENT_LOGS);
-        let mut last_request_id = 0;
-        for entry in entries {
-            let entry = entry?;
-            if let Some(id) = entry
-                .req_id
-                .strip_prefix("req-")
-                .and_then(|id| id.parse::<u64>().ok())
-            {
-                last_request_id = last_request_id.max(id);
-            }
-            totals.record(&entry);
-            if recent.len() < MAX_RECENT_LOGS {
-                recent.push_back(entry);
-            }
-        }
-
+    pub(crate) fn install_history(&self, totals: RequestTotals, recent: VecDeque<RequestLogEntry>) {
         let mut inner = self.inner.lock().expect("metrics mutex poisoned");
         inner.totals = totals;
         inner.recent = recent;
-        Ok(last_request_id)
+    }
+
+    #[cfg(test)]
+    fn restore_logs(
+        &self,
+        entries: impl Iterator<Item = Result<RequestLogEntry, GatewayError>>,
+    ) -> Result<(), GatewayError> {
+        let recent = entries.collect::<Result<VecDeque<_>, _>>()?;
+        let mut totals = RequestTotals::default();
+        for entry in recent.iter().rev() {
+            totals.record(entry);
+        }
+        self.install_history(totals, recent);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -387,6 +378,16 @@ impl MetricsStore {
         None
     }
 
+    pub fn clear_expired_payload_flags(&self, cutoff: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            for entry in &mut g.recent {
+                if entry.timestamp_secs < cutoff {
+                    entry.has_payload = false;
+                }
+            }
+        }
+    }
+
     pub fn mark_payload_archived(&self, req_id: &str) {
         if let Ok(mut g) = self.inner.lock()
             && let Some(entry) = g.recent.iter_mut().find(|entry| entry.req_id == req_id)
@@ -403,7 +404,7 @@ impl MetricsStore {
     /// Build an isolated stats snapshot strictly from a single user's request logs.
     pub fn snapshot_from_entries(&self, entries: Vec<RequestLogEntry>) -> GatewayStatsSnapshot {
         let mut totals = RequestTotals::default();
-        for entry in &entries {
+        for entry in entries.iter().rev() {
             totals.record(entry);
         }
         totals.snapshot(

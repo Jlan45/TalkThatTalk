@@ -9,7 +9,7 @@ use aes_gcm::{Aes256Gcm, Key, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use rand::RngCore;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use ttt_auth::{StoredOAuthToken, TokenStore};
 use ttt_core::{
     ClientKeyConfig, GatewayError, OAuthStorageConfig, ProxyConfig, QuotaSnapshot, StreamFailure,
@@ -245,17 +245,18 @@ impl GatewayDb {
         let plain = serde_json::to_vec(proxy)
             .map_err(|e| GatewayError::Internal(format!("failed to encode proxy: {e}")))?;
         let (nonce, ct) = encrypt_bytes(&self.master_key, &plain)?;
-        let written = conn.execute(
-            "INSERT INTO proxies (name, nonce, ciphertext, created_at, updated_at)
+        let written = conn
+            .execute(
+                "INSERT INTO proxies (name, nonce, ciphertext, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?4)
              ON CONFLICT(name) DO UPDATE SET
                nonce = excluded.nonce,
                ciphertext = excluded.ciphertext,
                updated_at = excluded.updated_at
              WHERE ?5",
-            params![proxy.name, nonce, ct, now_secs() as i64, overwrite],
-        )
-        .map_err(db_err)?;
+                params![proxy.name, nonce, ct, now_secs() as i64, overwrite],
+            )
+            .map_err(db_err)?;
         if written == 0 {
             return Err(GatewayError::Internal("代理名称在导入期间被占用".into()));
         }
@@ -339,7 +340,13 @@ impl GatewayDb {
             let (enabled, ru, au_json, rm, am_json) = if let Some(ue) = u_enabled {
                 let is_admin = u_role.as_deref() == Some("admin");
                 if is_admin {
-                    (key_enabled && ue != 0, false, "[]".to_string(), false, "[]".to_string())
+                    (
+                        key_enabled && ue != 0,
+                        false,
+                        "[]".to_string(),
+                        false,
+                        "[]".to_string(),
+                    )
                 } else {
                     (
                         key_enabled && ue != 0,
@@ -353,8 +360,7 @@ impl GatewayDb {
                 (key_enabled, k_ru, k_au_json, k_rm, k_am_json)
             };
 
-            let allowed_upstreams: Vec<String> =
-                serde_json::from_str(&au_json).unwrap_or_default();
+            let allowed_upstreams: Vec<String> = serde_json::from_str(&au_json).unwrap_or_default();
             let allowed_models: Vec<String> = serde_json::from_str(&am_json).unwrap_or_default();
             out.push(ClientKeyConfig {
                 key,
@@ -451,8 +457,7 @@ impl GatewayDb {
         for row in rows {
             let (key, name, enabled, ru, au_json, rm, am_json, owner_id, owner_name) =
                 row.map_err(db_err)?;
-            let allowed_upstreams: Vec<String> =
-                serde_json::from_str(&au_json).unwrap_or_default();
+            let allowed_upstreams: Vec<String> = serde_json::from_str(&au_json).unwrap_or_default();
             let allowed_models: Vec<String> = serde_json::from_str(&am_json).unwrap_or_default();
             out.push((
                 ClientKeyConfig {
@@ -565,10 +570,70 @@ impl GatewayDb {
             .conn
             .lock()
             .map_err(|_| GatewayError::Internal("db mutex poisoned".into()))?;
-        let mut stmt = conn.prepare(REQUEST_LOGS_NEWEST_FIRST).map_err(db_err)?;
-        // A negative SQLite LIMIT streams all rows without collecting the full history.
-        let rows = stmt.query_map([-1], read_request_log).map_err(db_err)?;
-        metrics.restore_logs(rows.map(|row| row.map_err(db_err)))
+        use crate::metrics::{MAX_RECENT_LOGS, RequestTotals};
+        // The log is append-only. Cache the last restored prefix, replay new rows
+        // in insertion order, and load the live archive flags separately.
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        let cached = tx
+            .query_row(
+                "SELECT log_id,max_request,totals FROM metrics_checkpoint WHERE singleton=1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, u64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(db_err)?;
+        let (cursor, mut max_request, mut totals) = cached
+            .and_then(|(id, max, json)| {
+                serde_json::from_str::<RequestTotals>(&json)
+                    .ok()
+                    .map(|t| (id, max, t))
+            })
+            .unwrap_or_default();
+        let last: i64 = tx
+            .query_row("SELECT COALESCE(MAX(id),0) FROM request_logs", [], |r| {
+                r.get(0)
+            })
+            .map_err(db_err)?;
+        if last > cursor {
+            let mut stmt=tx.prepare("SELECT req_id,user_id,timestamp_secs,upstream,model,path,status,ttft_ms,
+                duration_ms,total_bytes,input_tokens,output_tokens,total_tokens,cache_read_tokens,cache_write_tokens,
+                username,is_stream,ttft_measured,stream_failure,upstream_id,0
+                FROM request_logs WHERE id>?1 ORDER BY id").map_err(db_err)?;
+            for row in stmt.query_map([cursor], read_request_log).map_err(db_err)? {
+                let entry = row.map_err(db_err)?;
+                if let Some(id) = entry
+                    .req_id
+                    .strip_prefix("req-")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    max_request = max_request.max(id);
+                }
+                totals.record(&entry);
+            }
+            let json = serde_json::to_string(&totals)
+                .map_err(|e| GatewayError::Internal(e.to_string()))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO metrics_checkpoint VALUES (1,?1,?2,?3)",
+                params![last, max_request, json],
+            )
+            .map_err(db_err)?;
+        }
+        let recent = tx
+            .prepare(REQUEST_LOGS_NEWEST_FIRST)
+            .map_err(db_err)?
+            .query_map([MAX_RECENT_LOGS], read_request_log)
+            .map_err(db_err)?
+            .collect::<Result<_, _>>()
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        metrics.install_history(totals, recent);
+        Ok(max_request)
     }
 
     pub fn load_recent_logs_for_user(
@@ -606,6 +671,49 @@ impl GatewayDb {
         Ok(out)
     }
 
+    /// Called by the sole archive writer. Keep today and the previous days in UTC.
+    pub fn expire_archives(
+        &self,
+        archive: &crate::PayloadArchive,
+        days: u32,
+    ) -> Result<Option<u64>, GatewayError> {
+        if days == 0 {
+            return Ok(None);
+        }
+        let first_day = (now_secs() / 86400).saturating_sub(u64::from(days - 1)) * 86400;
+        let cutoff = crate::payload_archive::daily_file_name(first_day);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| GatewayError::Internal("db mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT file_name FROM request_payload_index
+             WHERE file_name < ?1 AND file_name GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].jsonl'"
+        ).map_err(db_err)?;
+        let files = stmt
+            .query_map([cutoff], |r| r.get::<_, String>(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        for file in files {
+            match fs::remove_file(archive.dir().join(&file)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(GatewayError::Internal(format!(
+                        "failed to expire {file}: {e}"
+                    )));
+                }
+            }
+            conn.execute(
+                "DELETE FROM request_payload_index WHERE file_name=?1",
+                [file],
+            )
+            .map_err(db_err)?;
+        }
+        Ok(Some(first_day))
+    }
+
     pub fn upsert_payload_location(
         &self,
         req_id: &str,
@@ -631,7 +739,10 @@ impl GatewayDb {
         Ok(())
     }
 
-    pub fn get_payload_location(&self, req_id: &str) -> Result<Option<PayloadLocation>, GatewayError> {
+    pub fn get_payload_location(
+        &self,
+        req_id: &str,
+    ) -> Result<Option<PayloadLocation>, GatewayError> {
         let conn = self
             .conn
             .lock()
@@ -666,8 +777,12 @@ impl GatewayDb {
         let trimmed = query.map(str::trim).filter(|q| !q.is_empty());
         let like = trimmed.map(|q| format!("%{}%", q.to_lowercase()));
         let status_clause = match status_filter {
-            Some("ok") => " AND (log.status >= 200 AND log.status < 400 AND log.stream_failure IS NULL)",
-            Some("err") => " AND (log.status < 200 OR log.status >= 400 OR log.stream_failure IS NOT NULL)",
+            Some("ok") => {
+                " AND (log.status >= 200 AND log.status < 400 AND log.stream_failure IS NULL)"
+            }
+            Some("err") => {
+                " AND (log.status < 200 OR log.status >= 400 OR log.stream_failure IS NOT NULL)"
+            }
             _ => "",
         };
         let search_clause = if like.is_some() {
@@ -728,8 +843,11 @@ impl GatewayDb {
         };
         let mut stmt = conn.prepare(&select_sql).map_err(db_err)?;
         let rows = if let Some(ref pattern) = like {
-            stmt.query_map(params![pattern, limit as i64, offset as i64], read_request_log)
-                .map_err(db_err)?
+            stmt.query_map(
+                params![pattern, limit as i64, offset as i64],
+                read_request_log,
+            )
+            .map_err(db_err)?
         } else {
             stmt.query_map(params![limit as i64, offset as i64], read_request_log)
                 .map_err(db_err)?
@@ -1050,7 +1168,11 @@ impl GatewayDb {
         Ok(affected > 0)
     }
 
-    pub fn update_user_password(&self, id: i64, new_password_hash: &str) -> Result<bool, GatewayError> {
+    pub fn update_user_password(
+        &self,
+        id: i64,
+        new_password_hash: &str,
+    ) -> Result<bool, GatewayError> {
         let now = now_secs() as i64;
         let conn = self
             .conn
@@ -1188,9 +1310,8 @@ impl TokenStore for GatewayDb {
         for row in rows {
             let (acct, nonce, ct) = row.map_err(db_err)?;
             let plain = decrypt_bytes(&self.master_key, &nonce, &ct)?;
-            let tok: StoredOAuthToken = serde_json::from_slice(&plain).map_err(|e| {
-                GatewayError::Auth(format!("corrupted oauth token in SQLite: {e}"))
-            })?;
+            let tok: StoredOAuthToken = serde_json::from_slice(&plain)
+                .map_err(|e| GatewayError::Auth(format!("corrupted oauth token in SQLite: {e}")))?;
             map.insert(acct, tok);
         }
         Ok(map)
@@ -1307,6 +1428,15 @@ fn init_schema(conn: &Connection, master_key: &[u8; 32]) -> Result<(), GatewayEr
              stream_failure TEXT
          );
 
+         CREATE TABLE IF NOT EXISTS metrics_checkpoint (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            log_id INTEGER NOT NULL, max_request INTEGER NOT NULL, totals TEXT NOT NULL
+         );
+         CREATE TRIGGER IF NOT EXISTS metrics_invalidate_update AFTER UPDATE ON request_logs
+            BEGIN DELETE FROM metrics_checkpoint; END;
+         CREATE TRIGGER IF NOT EXISTS metrics_invalidate_delete AFTER DELETE ON request_logs
+            BEGIN DELETE FROM metrics_checkpoint; END;
+
          CREATE TABLE IF NOT EXISTS quota_snapshots (
              upstream_id TEXT NOT NULL PRIMARY KEY,
              payload_json TEXT NOT NULL,
@@ -1319,12 +1449,16 @@ fn init_schema(conn: &Connection, master_key: &[u8; 32]) -> Result<(), GatewayEr
              byte_offset INTEGER NOT NULL,
              byte_len INTEGER NOT NULL,
              created_at INTEGER NOT NULL
-         );",
+         );
+         CREATE INDEX IF NOT EXISTS payload_file ON request_payload_index(file_name);",
     )
     .map_err(db_err)?;
 
     // Idempotent migrations for existing databases.
-    let _ = conn.execute("ALTER TABLE client_keys ADD COLUMN owner_user_id INTEGER", []);
+    let _ = conn.execute(
+        "ALTER TABLE client_keys ADD COLUMN owner_user_id INTEGER",
+        [],
+    );
     let _ = conn.execute(
         "ALTER TABLE users ADD COLUMN allow_private_upstreams INTEGER NOT NULL DEFAULT 1",
         [],
@@ -1359,7 +1493,9 @@ fn init_schema(conn: &Connection, master_key: &[u8; 32]) -> Result<(), GatewayEr
     if let Err(err) = conn.execute(
         "ALTER TABLE request_logs ADD COLUMN ttft_measured INTEGER NOT NULL DEFAULT 0",
         [],
-    ) && conn.prepare("SELECT ttft_measured FROM request_logs LIMIT 0").is_err()
+    ) && conn
+        .prepare("SELECT ttft_measured FROM request_logs LIMIT 0")
+        .is_err()
     {
         return Err(db_err(err));
     }
@@ -1502,7 +1638,11 @@ fn read_request_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLogEntry
         model: row.get(4)?,
         path: row.get(5)?,
         status: row.get::<_, i64>(6)? as u16,
-        ttft_ms: if ttft_measured { row.get::<_, i64>(7)? as u64 } else { 0 },
+        ttft_ms: if ttft_measured {
+            row.get::<_, i64>(7)? as u64
+        } else {
+            0
+        },
         ttft_measured,
         duration_ms: row.get::<_, i64>(8)? as u64,
         total_bytes: row.get::<_, i64>(9)? as u64,
@@ -1533,7 +1673,9 @@ fn encrypt_bytes(key: &[u8; 32], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>),
 
 fn decrypt_bytes(key: &[u8; 32], nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, GatewayError> {
     if nonce.len() != 12 {
-        return Err(GatewayError::Internal("invalid AES-GCM nonce length".into()));
+        return Err(GatewayError::Internal(
+            "invalid AES-GCM nonce length".into(),
+        ));
     }
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
     cipher
@@ -1695,7 +1837,7 @@ mod tests {
         }
         assert_eq!(
             db.list_client_keys().unwrap()[0].allowed_upstreams,
-            [work.id.clone()]
+            std::slice::from_ref(&work.id)
         );
         let setting = db
             .get_setting("default_user_allowed_upstreams")
@@ -1703,7 +1845,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             serde_json::from_str::<Vec<String>>(&setting).unwrap(),
-            [work.id.clone()]
+            std::slice::from_ref(&work.id)
         );
         assert!(db.list_quota_snapshots().unwrap().contains_key(&work.id));
 
@@ -1844,7 +1986,8 @@ mod tests {
         assert_eq!(tok.refresh_token.as_deref(), Some("rt-456"));
 
         // Verify SQLite settings table
-        db.set_setting("admin_api_key", Some("secret-admin")).unwrap();
+        db.set_setting("admin_api_key", Some("secret-admin"))
+            .unwrap();
         assert_eq!(
             db.get_setting("admin_api_key").unwrap().as_deref(),
             Some("secret-admin")
@@ -1953,7 +2096,13 @@ mod tests {
         entry2.status = 500;
         entry2.model = Some("claude-sonnet".into());
         db.insert_request_log(&entry1).unwrap();
+        let metrics = MetricsStore::new();
+        assert_eq!(db.restore_request_metrics(&metrics).unwrap(), 101);
         db.insert_request_log(&entry2).unwrap();
+        for _ in 0..2 {
+            assert_eq!(db.restore_request_metrics(&metrics).unwrap(), 102);
+            assert_eq!(metrics.snapshot().total_requests, 2);
+        }
 
         let loc = PayloadLocation {
             file_name: "2023-11-14.jsonl".into(),
@@ -1977,5 +2126,23 @@ mod tests {
         assert_eq!(err_total, 1);
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].req_id, "req-102");
+
+        let dir = std::env::temp_dir().join(format!("ttt-expire-{}", std::process::id()));
+        let archive = crate::PayloadArchive::open(dir.clone()).unwrap();
+        let path = dir.join("2023-11-14.jsonl");
+        fs::write(&path, b"test").unwrap();
+        db.expire_archives(&archive, 0).unwrap();
+        assert!(path.exists());
+        db.expire_archives(&archive, 1).unwrap();
+        assert!(!path.exists());
+        assert!(db.get_payload_location("req-102").unwrap().is_none());
+        fs::remove_dir(dir).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM request_logs WHERE req_id='req-102'", [])
+            .unwrap();
+        assert_eq!(db.restore_request_metrics(&metrics).unwrap(), 101);
+        assert_eq!(metrics.snapshot().total_requests, 1);
     }
 }

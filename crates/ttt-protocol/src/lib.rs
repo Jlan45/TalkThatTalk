@@ -236,9 +236,12 @@ mod tests {
         );
         assert!(translated.is_stream);
 
-        let mut tr =
-            create_sse_translator(ProtocolFamily::OpenAi, ProtocolFamily::Gemini, "gemini-2.5-flash".into())
-                .unwrap();
+        let mut tr = create_sse_translator(
+            ProtocolFamily::OpenAi,
+            ProtocolFamily::Gemini,
+            "gemini-2.5-flash".into(),
+        )
+        .unwrap();
         let mut out = VecDeque::new();
         tr.on_data_line(
             r#"{"candidates":[{"content":{"parts":[{"text":"pong"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2}}"#,
@@ -324,9 +327,13 @@ mod tests {
     #[test]
     fn openai_to_antigravity_roundtrip() {
         let req = br#"{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
-        let translated =
-            translate_request(ProtocolFamily::OpenAi, ProtocolFamily::Antigravity, req, None)
-                .unwrap();
+        let translated = translate_request(
+            ProtocolFamily::OpenAi,
+            ProtocolFamily::Antigravity,
+            req,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             translated.target_path_and_query,
             "/v1internal:streamGenerateContent?alt=sse"

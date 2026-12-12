@@ -113,6 +113,43 @@ pub(crate) fn openai_to_google_request(
     Ok((model, stream, Value::Object(out)))
 }
 
+fn google_user_parts(content: &Value) -> Result<Vec<Value>, GatewayError> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let invalid = || {
+        GatewayError::InvalidRequest(
+        "Google translation requires text or an inline base64 image (PNG, JPEG, WebP, HEIC or HEIF)".into())
+    };
+    if let Some(text) = content.as_str() {
+        return Ok(vec![json!({"text":text})]);
+    }
+    content
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|part| match part["type"].as_str() {
+            Some("text") => Ok(json!({"text":part["text"].as_str().ok_or_else(invalid)?})),
+            Some("image_url") => {
+                let (mime, data) = part
+                    .pointer("/image_url/url")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.strip_prefix("data:"))
+                    .and_then(|s| s.split_once(";base64,"))
+                    .ok_or_else(invalid)?;
+                if !matches!(
+                    mime,
+                    "image/png" | "image/jpeg" | "image/webp" | "image/heic" | "image/heif"
+                ) || data.is_empty()
+                    || STANDARD.decode(data).is_err()
+                {
+                    return Err(invalid());
+                }
+                Ok(json!({"inlineData":{"mimeType":mime,"data":data}}))
+            }
+            _ => Err(invalid()),
+        })
+        .collect()
+}
+
 fn google_contents(
     messages: &[Value],
     antigravity: bool,
@@ -205,7 +242,7 @@ fn google_contents(
             _ => {
                 contents.push(json!({
                     "role": "user",
-                    "parts": [{ "text": text }],
+                    "parts": google_user_parts(&msg["content"])?,
                 }));
             }
         }
@@ -495,4 +532,19 @@ pub(crate) fn google_finish_reason(v: &Value, has_tools: bool) -> Option<&'stati
         "STOP" if has_tools => Some("tool_calls"),
         _ => Some("stop"),
     }
+}
+
+#[test]
+fn preserves_interleaved_google_images_and_rejects_remote_urls() {
+    let mut parts = json!([{"type":"text","text":"before"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"text","text":"after"}]);
+    assert_eq!(
+        google_user_parts(&parts).unwrap(),
+        vec![
+            json!({"text":"before"}),
+            json!({"inlineData":{"mimeType":"image/png","data":"AAAA"}}),
+            json!({"text":"after"})
+        ]
+    );
+    parts[1]["image_url"]["url"] = json!("https://example.org/image");
+    assert!(google_user_parts(&parts).is_err());
 }

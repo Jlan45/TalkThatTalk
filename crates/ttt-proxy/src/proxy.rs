@@ -23,10 +23,11 @@ use ttt_protocol::{
 };
 
 use crate::affinity::{AffinityContext, AffinityExtractor};
+use crate::body::IdleBody;
 use crate::body::{ProxyBody, SegmentedBody, UploadTiming, UpstreamBody, upstream_ttft_ms};
 use crate::clash_manager::ClashProxyManager;
-use crate::client::{build_upstream_client, UpstreamHttpClient};
-use crate::model_extract::{find_model_span, ModelSpan};
+use crate::client::{UpstreamHttpClient, build_upstream_client};
+use crate::model_extract::{ModelSpan, find_model_span};
 pub use crate::router::AccessPolicy;
 use crate::router::{ParsedEndpoint, Router, UpstreamNode};
 
@@ -69,6 +70,8 @@ pub struct ProxyEngine {
     affinity_extractor: AffinityExtractor,
     client_keys: ArcSwap<HashMap<String, CompiledClientKey>>,
     max_inspect_body_bytes: usize,
+    header_timeout: Duration,
+    idle_timeout: Duration,
     tap_tx: Option<mpsc::Sender<TapEvent>>,
 }
 
@@ -90,6 +93,8 @@ impl ProxyEngine {
             affinity_extractor,
             client_keys: ArcSwap::from_pointee(compiled),
             max_inspect_body_bytes: cfg.server.max_inspect_body_bytes,
+            header_timeout: Duration::from_secs(cfg.pool.response_header_timeout_secs.max(1)),
+            idle_timeout: Duration::from_secs(cfg.pool.response_idle_timeout_secs.max(1)),
             tap_tx,
         })
     }
@@ -109,29 +114,39 @@ impl ProxyEngine {
         node: &UpstreamNode,
         req: Request<ProxyBody>,
         tap_request_id: Option<RequestId>,
-    ) -> Result<(Response<Incoming>, Option<UploadTiming>), GatewayError> {
+    ) -> Result<(Response<IdleBody<Incoming>>, Option<UploadTiming>), GatewayError> {
         let upload_timing = self.tap_tx.as_ref().map(|_| UploadTiming::default());
-        let request_tap = tap_request_id
-            .and_then(|req_id| self.tap_tx.as_ref().map(|tx| (req_id, tx.clone())));
+        let request_tap =
+            tap_request_id.and_then(|req_id| self.tap_tx.as_ref().map(|tx| (req_id, tx.clone())));
         let req = req.map(|body| UpstreamBody::new(body, upload_timing.clone(), request_tap));
-        let response = if let Some(ref proxy_name) = node.proxy {
-            let client = self.clash_manager.get_client(proxy_name).ok_or_else(|| {
-                GatewayError::UpstreamConnect(format!(
-                    "{}: configured proxy '{}' is not active or disabled",
-                    node.name, proxy_name
-                ))
-            })?;
-            client
-                .request(req)
-                .await
-                .map_err(|e| GatewayError::UpstreamConnect(format!("{} (via {}): {e}", node.name, proxy_name)))?
-        } else {
-            self.client
-                .request(req)
-                .await
-                .map_err(|e| GatewayError::UpstreamConnect(format!("{}: {e}", node.name)))?
+        let send = async {
+            if let Some(ref proxy_name) = node.proxy {
+                let client = self.clash_manager.get_client(proxy_name).ok_or_else(|| {
+                    GatewayError::UpstreamConnect(format!(
+                        "{}: configured proxy '{}' is not active or disabled",
+                        node.name, proxy_name
+                    ))
+                })?;
+                client.request(req).await.map_err(|e| {
+                    GatewayError::UpstreamConnect(format!(
+                        "{} (via {}): {e}",
+                        node.name, proxy_name
+                    ))
+                })
+            } else {
+                self.client
+                    .request(req)
+                    .await
+                    .map_err(|e| GatewayError::UpstreamConnect(format!("{}: {e}", node.name)))
+            }
         };
-        Ok((response, upload_timing))
+        let response = tokio::time::timeout(self.header_timeout, send)
+            .await
+            .map_err(|_| GatewayError::UpstreamTimeout)??;
+        Ok((
+            response.map(|body| IdleBody::new(body, self.idle_timeout)),
+            upload_timing,
+        ))
     }
 
     /// Atomically replace the active client API key policies without interrupting hot-path traffic.
@@ -215,8 +230,10 @@ impl ProxyEngine {
         };
         *req.uri_mut() = Uri::from_static(target);
         req.headers_mut().clear();
-        req.headers_mut()
-            .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        req.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
         self.dispatch(req, Some(policy)).await
     }
 
@@ -229,17 +246,38 @@ impl ProxyEngine {
         let started_at = Instant::now();
 
         let ingress = detect_ingress_protocol(req.uri().path());
-        match self.forward(req, req_id, started_at, policy).await {
+        let mut telemetry = RequestTelemetry {
+            req_id,
+            started_at,
+            lifetime: None,
+        };
+        match self.forward(req, &mut telemetry, policy).await {
             Ok(resp) => resp,
-            Err(err) => error_response(&err, req_id, ingress),
+            Err(err) => {
+                if let (Some(tx), Some(lifetime)) = (&self.tap_tx, telemetry.lifetime) {
+                    let _ = tx
+                        .send(TapEvent::ResponseEnd {
+                            req_id,
+                            lifetime: Some(lifetime),
+                            status: err.status_code(),
+                            is_stream: false,
+                            stream_failure: None,
+                            total_bytes: 0,
+                            ttft_ms: None,
+                            duration_ms: started_at.elapsed().as_millis() as u64,
+                            await_client_end: false,
+                        })
+                        .await;
+                }
+                error_response(&err, req_id, ingress)
+            }
         }
     }
 
     async fn forward(
         &self,
         req: Request<Incoming>,
-        req_id: RequestId,
-        started_at: Instant,
+        telemetry: &mut RequestTelemetry,
         session_policy: Option<AccessPolicy>,
     ) -> Result<Response<ProxyBody>, GatewayError> {
         let is_playground = session_policy.is_some();
@@ -251,7 +289,9 @@ impl ProxyEngine {
                 None
             } else {
                 Some(resolve_client_policy(&keys, req.headers()).ok_or_else(|| {
-                    GatewayError::Unauthorized("missing, invalid, or disabled gateway API key".into())
+                    GatewayError::Unauthorized(
+                        "missing, invalid, or disabled gateway API key".into(),
+                    )
                 })?)
             }
         };
@@ -264,8 +304,7 @@ impl ProxyEngine {
                 .into_iter()
                 .filter(|m| {
                     if let Some(pol) = &active_policy {
-                        pol.allows_model(Some(m))
-                            && self.router.has_accessible_node(m, Some(pol))
+                        pol.allows_model(Some(m)) && self.router.has_accessible_node(m, Some(pol))
                     } else {
                         self.router.has_accessible_node(m, None)
                     }
@@ -289,26 +328,23 @@ impl ProxyEngine {
 
         // 2. Decide between pure streaming zero-copy fast path vs lightweight JSON model scan.
         let ingress_proto = detect_ingress_protocol(parts.uri.path());
-        let inspect = self.router.needs_body_inspection();
-        let requires_anthropic_body = ingress_proto == Some(ProtocolFamily::Anthropic);
-        let policy_requires_model = active_policy
-            .as_ref()
-            .is_some_and(|p| p.allowed_models.is_some());
+        let gemini = gemini_model(parts.uri.path());
         let can_pure_stream = !is_playground
-            && !policy_requires_model
-            && !requires_anthropic_body
-            && should_use_pure_stream(
-                &parts.method,
-                &parts.headers,
-                inspect,
-                self.max_inspect_body_bytes,
-            );
-
-        let telemetry = RequestTelemetry {
-            req_id,
-            started_at,
-            lifetime: self.tap_tx.as_ref().map(|_| Arc::new(started_at)),
-        };
+            && !active_policy
+                .as_ref()
+                .is_some_and(|p| p.allowed_models.is_some())
+            && ((ingress_proto == Some(ProtocolFamily::OpenAi) && self.router.can_stream_chat())
+                || (ingress_proto.is_none()
+                    && (!self.router.needs_body_inspection()
+                        || matches!(
+                            parts.method,
+                            Method::GET | Method::HEAD | Method::DELETE | Method::OPTIONS
+                        )
+                        || !parts
+                            .headers
+                            .get(header::CONTENT_TYPE)
+                            .and_then(|h| h.to_str().ok())
+                            .is_some_and(|v| v.contains("json")))));
 
         if can_pure_stream {
             return self
@@ -325,7 +361,7 @@ impl ProxyEngine {
                 .await;
         }
 
-        // 3. Lightweight inspect path: buffer bounded body once, scan `"model"` with SIMD memmem
+        // 3. Lightweight inspect path: buffer bounded body once, scan `"model"` with memchr2
         //    (no full JSON DOM deserialization), enable zero-copy slice rewrite + pre-first-byte retry.
         let limited = Limited::new(incoming_body, self.max_inspect_body_bytes);
         let raw_body = limited
@@ -342,21 +378,25 @@ impl ProxyEngine {
             })?
             .to_bytes();
         let raw_body = if is_playground {
-            let chat: PlaygroundChat = serde_json::from_slice(&raw_body)
-                .map_err(|err| GatewayError::InvalidRequest(format!("invalid Playground request: {err}")))?;
-            let encoded = serde_json::to_vec(&chat)
-                .map_err(|err| GatewayError::Internal(format!("failed to encode Playground request: {err}")))?;
+            let chat: PlaygroundChat = serde_json::from_slice(&raw_body).map_err(|err| {
+                GatewayError::InvalidRequest(format!("invalid Playground request: {err}"))
+            })?;
+            let encoded = serde_json::to_vec(&chat).map_err(|err| {
+                GatewayError::Internal(format!("failed to encode Playground request: {err}"))
+            })?;
             Bytes::from(encoded)
         } else {
             raw_body
         };
 
         let model_span = find_model_span(&raw_body);
-        let extracted_model = model_span
-            .as_ref()
-            .and_then(|s| s.as_str(&raw_body))
-            .map(ToOwned::to_owned)
-            .or(header_model);
+        let extracted_model = gemini.map(str::to_owned).or_else(|| {
+            model_span
+                .as_ref()
+                .and_then(|s| s.as_str(&raw_body))
+                .map(ToOwned::to_owned)
+                .or(header_model)
+        });
 
         if let Some(pol) = &active_policy
             && !pol.allows_model(extracted_model.as_deref())
@@ -393,7 +433,7 @@ impl ProxyEngine {
         model: Option<&str>,
         policy: Option<&AccessPolicy>,
         body: Incoming,
-        telemetry: RequestTelemetry,
+        telemetry: &mut RequestTelemetry,
     ) -> Result<Response<ProxyBody>, GatewayError> {
         let req_id = telemetry.req_id;
         let affinity = if self.router.needs_affinity_extraction(model, policy) {
@@ -421,13 +461,14 @@ impl ProxyEngine {
                 model.unwrap_or("<default>")
             )));
         }
-        let node = plan.candidates.first().ok_or_else(|| {
-            GatewayError::NoRoute(model.unwrap_or("<default>").to_string())
-        })?;
+        let node = plan
+            .candidates
+            .first()
+            .ok_or_else(|| GatewayError::NoRoute(model.unwrap_or("<default>").to_string()))?;
 
         let (target_proto, endpoint) = node.resolve_endpoint(ingress_proto);
         self.emit_start(
-            &telemetry,
+            telemetry,
             policy.and_then(|p| p.owner_user_id),
             node,
             model,
@@ -437,7 +478,8 @@ impl ProxyEngine {
             ingress_proto,
             Some(target_proto),
             incoming_headers,
-        );
+        )
+        .await;
 
         let (cred_handle, upstream_req) = self.build_upstream_request(
             node,
@@ -452,36 +494,43 @@ impl ProxyEngine {
             req_id,
         )?;
 
-        let (upstream_resp, upload_timing) =
-            match self.send_upstream_request(node, upstream_req, Some(req_id)).await {
+        let (upstream_resp, upload_timing) = match self
+            .send_upstream_request(node, upstream_req, Some(req_id))
+            .await
+        {
             Ok(result) => result,
             Err(err) => {
-                node.record_transient_failure(self.router.routing_config().failure_cooldown_base_secs);
+                node.record_transient_failure(
+                    self.router.routing_config().failure_cooldown_base_secs,
+                );
                 return Err(err);
             }
         };
 
         let status = upstream_resp.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
-            let cooldown = parse_retry_after(upstream_resp.headers())
-                .unwrap_or(node.default_cooldown_secs);
-            node.auth.on_rate_limited(cred_handle, cooldown);
-            node.mark_cooldown(cooldown);
+            let cooldown =
+                parse_retry_after(upstream_resp.headers()).unwrap_or(node.default_cooldown_secs);
+            if node.auth.on_rate_limited(cred_handle, cooldown) {
+                node.mark_cooldown(cooldown);
+            }
         } else if is_retryable_status(status) {
             node.record_transient_failure(self.router.routing_config().failure_cooldown_base_secs);
         } else {
             node.record_success();
         }
 
-        Ok(self.wrap_upstream_response(
-            upstream_resp,
-            node,
-            affinity_source,
-            path_and_query,
-            telemetry,
-            upload_timing,
-            target_proto,
-        ))
+        Ok(self
+            .wrap_upstream_response(
+                upstream_resp,
+                node,
+                affinity_source,
+                path_and_query,
+                telemetry,
+                upload_timing,
+                target_proto,
+            )
+            .await)
     }
 
     /// Buffered lightweight-inspect path with zero-copy model rewriting, cross-protocol
@@ -497,20 +546,21 @@ impl ProxyEngine {
         policy: Option<&AccessPolicy>,
         raw_body: Bytes,
         model_span: Option<ModelSpan>,
-        telemetry: RequestTelemetry,
+        telemetry: &mut RequestTelemetry,
     ) -> Result<Response<ProxyBody>, GatewayError> {
         let req_id = telemetry.req_id;
-        let affinity: Option<AffinityContext> = if self.router.needs_affinity_extraction(model, policy) {
-            self.affinity_extractor.extract(
-                incoming_headers,
-                &raw_body,
-                ingress_proto,
-                policy.and_then(|p| p.owner_user_id),
-                model,
-            )
-        } else {
-            None
-        };
+        let affinity: Option<AffinityContext> =
+            if self.router.needs_affinity_extraction(model, policy) {
+                self.affinity_extractor.extract(
+                    incoming_headers,
+                    &raw_body,
+                    ingress_proto,
+                    policy.and_then(|p| p.owner_user_id),
+                    model,
+                )
+            } else {
+                None
+            };
         let affinity_hash = affinity.as_ref().map(|a| a.hash);
         let affinity_source = affinity.as_ref().map(|a| a.source.as_str());
 
@@ -555,7 +605,7 @@ impl ProxyEngine {
             let (target_proto, endpoint) = node.resolve_endpoint(ingress_proto);
             let cross_proto = ingress_proto.filter(|&in_p| needs_translation(in_p, target_proto));
             self.emit_start(
-                &telemetry,
+                telemetry,
                 policy.and_then(|p| p.owner_user_id),
                 node,
                 model,
@@ -565,14 +615,17 @@ impl ProxyEngine {
                 ingress_proto,
                 Some(target_proto),
                 incoming_headers,
-            );
+            )
+            .await;
             if !raw_body.is_empty()
                 && let Some(tx) = &self.tap_tx
             {
-                let _ = tx.try_send(TapEvent::RequestChunk {
-                    req_id,
-                    data: raw_body.clone(),
-                });
+                let _ = tx
+                    .send(TapEvent::RequestChunk {
+                        req_id,
+                        data: raw_body.clone(),
+                    })
+                    .await;
             }
             let antigravity_session_hint = affinity
                 .as_ref()
@@ -654,6 +707,11 @@ impl ProxyEngine {
                     )
                 } else {
                     let mapped_model = model.and_then(|m| node.mapped_model(m));
+                    let native_path = if target_proto == ProtocolFamily::Gemini {
+                        rewrite_gemini_path(path_and_query, mapped_model)?
+                    } else {
+                        path_and_query.to_string()
+                    };
                     if let Some(cleaned) = strip_openai_cache_fields_if_present(
                         &raw_body,
                         mapped_model,
@@ -662,7 +720,7 @@ impl ProxyEngine {
                         let len = cleaned.len() as u64;
                         let tap_body = self.tap_tx.is_some().then(|| cleaned.clone());
                         (
-                            path_and_query.to_string(),
+                            native_path,
                             ProxyBody::full(cleaned),
                             Some(len),
                             Vec::new(),
@@ -679,7 +737,7 @@ impl ProxyEngine {
                             self.tap_tx.is_some(),
                         );
                         (
-                            path_and_query.to_string(),
+                            native_path,
                             body,
                             cl,
                             Vec::new(),
@@ -693,7 +751,7 @@ impl ProxyEngine {
                 if let Some(tx) = &self.tap_tx {
                     if target_path != path_and_query {
                         self.emit_start(
-                            &telemetry,
+                            telemetry,
                             policy.and_then(|p| p.owner_user_id),
                             node,
                             model,
@@ -703,19 +761,24 @@ impl ProxyEngine {
                             ingress_proto,
                             Some(target_proto),
                             incoming_headers,
-                        );
+                        )
+                        .await;
                         if !raw_body.is_empty() {
-                            let _ = tx.try_send(TapEvent::RequestChunk {
-                                req_id,
-                                data: raw_body.clone(),
-                            });
+                            let _ = tx
+                                .send(TapEvent::RequestChunk {
+                                    req_id,
+                                    data: raw_body.clone(),
+                                })
+                                .await;
                         }
                     }
                     if let Some(up_body) = upstream_body_for_tap {
-                        let _ = tx.try_send(TapEvent::UpstreamRequestBody {
-                            req_id,
-                            data: up_body,
-                        });
+                        let _ = tx
+                            .send(TapEvent::UpstreamRequestBody {
+                                req_id,
+                                data: up_body,
+                            })
+                            .await;
                     }
                 }
 
@@ -739,13 +802,15 @@ impl ProxyEngine {
 
                 if cross_proto.is_some() {
                     // Request uncompressed payload so we can parse/translate JSON or SSE cleanly.
-                    upstream_req
-                        .headers_mut()
-                        .insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+                    upstream_req.headers_mut().insert(
+                        header::ACCEPT_ENCODING,
+                        HeaderValue::from_static("identity"),
+                    );
                     if translated_is_stream {
-                        upstream_req
-                            .headers_mut()
-                            .insert(header::ACCEPT, HeaderValue::from_static("text/event-stream"));
+                        upstream_req.headers_mut().insert(
+                            header::ACCEPT,
+                            HeaderValue::from_static("text/event-stream"),
+                        );
                     }
                 }
 
@@ -794,12 +859,13 @@ impl ProxyEngine {
                             .headers()
                             .get("x-should-retry")
                             .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"false"));
-                        if status == StatusCode::TOO_MANY_REQUESTS && !upstream_disallows_retry {
+                        if status == StatusCode::TOO_MANY_REQUESTS {
                             let cooldown = parse_retry_after(resp.headers())
                                 .unwrap_or(node.default_cooldown_secs);
-                            node.auth.on_rate_limited(cred_handle, cooldown);
-                            node.mark_cooldown(cooldown);
-                            if has_more_attempts {
+                            if node.auth.on_rate_limited(cred_handle, cooldown) {
+                                node.mark_cooldown(cooldown);
+                            }
+                            if has_more_attempts && !upstream_disallows_retry {
                                 warn!(
                                     %req_id,
                                     upstream = %node.name,
@@ -852,15 +918,17 @@ impl ProxyEngine {
                                 .await;
                         }
 
-                        let response = self.wrap_upstream_response(
-                            resp,
-                            node,
-                            affinity_source,
-                            path_and_query,
-                            telemetry,
-                            upload_timing,
-                            target_proto,
-                        );
+                        let response = self
+                            .wrap_upstream_response(
+                                resp,
+                                node,
+                                affinity_source,
+                                path_and_query,
+                                telemetry,
+                                upload_timing,
+                                target_proto,
+                            )
+                            .await;
                         if cross_proto == Some(ProtocolFamily::Anthropic) && !status.is_success() {
                             return Ok(translate_anthropic_error(response, req_id).await);
                         }
@@ -884,7 +952,8 @@ impl ProxyEngine {
             }
         }
 
-        Err(last_err.unwrap_or_else(|| GatewayError::Internal("exhausted upstream candidates".into())))
+        Err(last_err
+            .unwrap_or_else(|| GatewayError::Internal("exhausted upstream candidates".into())))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -994,24 +1063,26 @@ impl ProxyEngine {
             "forwarding request to upstream"
         );
 
-        let req = builder
-            .body(body)
-            .map_err(|e| GatewayError::Internal(format!("failed to build upstream request: {e}")))?;
+        let req = builder.body(body).map_err(|e| {
+            GatewayError::Internal(format!("failed to build upstream request: {e}"))
+        })?;
         Ok((cred_handle, req))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn wrap_upstream_response(
+    async fn wrap_upstream_response(
         &self,
-        upstream_resp: Response<Incoming>,
+        upstream_resp: Response<IdleBody<Incoming>>,
         node: &UpstreamNode,
         affinity_source: Option<&str>,
         path_and_query: &str,
-        telemetry: RequestTelemetry,
+        telemetry: &mut RequestTelemetry,
         upload_timing: Option<UploadTiming>,
         target_proto: ProtocolFamily,
     ) -> Response<ProxyBody> {
-        let RequestTelemetry { req_id, started_at, lifetime } = telemetry;
+        let req_id = telemetry.req_id;
+        let started_at = telemetry.started_at;
+        let lifetime = telemetry.lifetime.clone();
         let (parts, body) = upstream_resp.into_parts();
         let status = parts.status;
         let is_sse = is_event_stream(&parts.headers);
@@ -1063,10 +1134,12 @@ impl ProxyEngine {
             }
 
             if let Some(tx) = &self.tap_tx {
-                let _ = tx.try_send(TapEvent::ResponseHeaders {
-                    req_id,
-                    headers: sanitize_headers(headers),
-                });
+                let _ = tx
+                    .send(TapEvent::ResponseHeaders {
+                        req_id,
+                        headers: sanitize_headers(headers),
+                    })
+                    .await;
             }
         }
 
@@ -1089,17 +1162,19 @@ impl ProxyEngine {
     #[allow(clippy::too_many_arguments)]
     async fn wrap_translated_response(
         &self,
-        upstream_resp: Response<Incoming>,
+        upstream_resp: Response<IdleBody<Incoming>>,
         ingress_proto: ProtocolFamily,
         upstream_proto: ProtocolFamily,
         model: &str,
         node: &UpstreamNode,
         affinity_source: Option<&str>,
         client_wants_stream: bool,
-        telemetry: RequestTelemetry,
+        telemetry: &mut RequestTelemetry,
         upload_timing: Option<UploadTiming>,
     ) -> Result<Response<ProxyBody>, GatewayError> {
-        let RequestTelemetry { req_id, started_at, lifetime } = telemetry;
+        let req_id = telemetry.req_id;
+        let started_at = telemetry.started_at;
+        let lifetime = telemetry.lifetime.clone();
         let (parts, body) = upstream_resp.into_parts();
         let status = parts.status;
         let explicit_json = parts
@@ -1152,10 +1227,12 @@ impl ProxyEngine {
             }
 
             if let Some(tx) = &self.tap_tx {
-                let _ = tx.try_send(TapEvent::ResponseHeaders {
-                    req_id,
-                    headers: sanitize_headers(headers),
-                });
+                let _ = tx
+                    .send(TapEvent::ResponseHeaders {
+                        req_id,
+                        headers: sanitize_headers(headers),
+                    })
+                    .await;
             }
         }
 
@@ -1183,14 +1260,21 @@ impl ProxyEngine {
         let mut ttft_ms = None;
         let upstream_bytes = body
             .map_frame(|frame| {
-                if upload_timing.is_some() && frame.data_ref().is_some_and(|data| !data.is_empty()) {
+                if upload_timing.is_some() && frame.data_ref().is_some_and(|data| !data.is_empty())
+                {
                     ttft_ms = upstream_ttft_ms(upload_timing.take().as_ref());
                 }
                 frame
             })
             .collect()
             .await
-            .map_err(|e| GatewayError::UpstreamConnect(format!("{}: {e}", node.name)))?
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    GatewayError::UpstreamTimeout
+                } else {
+                    GatewayError::UpstreamConnect(format!("{}: {e}", node.name))
+                }
+            })?
             .to_bytes();
 
         if explicit_json || client_wants_stream {
@@ -1201,7 +1285,10 @@ impl ProxyEngine {
                         node.name
                     ))
                 })?;
-            if let Some(error) = payload.get("error").filter(|error| error.is_object() || error.is_string()) {
+            if let Some(error) = payload
+                .get("error")
+                .filter(|error| error.is_object() || error.is_string())
+            {
                 let message = error
                     .get("message")
                     .and_then(serde_json::Value::as_str)
@@ -1223,28 +1310,37 @@ impl ProxyEngine {
         };
         if let Some(tx) = &self.tap_tx {
             let elapsed = started_at.elapsed().as_millis() as u64;
-            let _ = tx.try_send(TapEvent::ResponseChunk {
-                req_id,
-                data: upstream_bytes.clone(),
-            });
-            let _ = tx.try_send(TapEvent::ClientResponseChunk {
-                req_id,
-                data: translated.clone(),
-            });
-            let _ = tx.try_send(TapEvent::ResponseEnd {
-                req_id,
-                lifetime,
-                status,
-                is_stream: client_wants_stream,
-                stream_failure: None,
-                total_bytes: upstream_bytes.len() as u64,
-                ttft_ms,
-                duration_ms: elapsed,
-                await_client_end: false,
-            });
+            let _ = tx
+                .send(TapEvent::ResponseChunk {
+                    req_id,
+                    data: upstream_bytes.clone(),
+                })
+                .await;
+            let _ = tx
+                .send(TapEvent::ClientResponseChunk {
+                    req_id,
+                    data: translated.clone(),
+                })
+                .await;
+            let _ = tx
+                .send(TapEvent::ResponseEnd {
+                    req_id,
+                    lifetime,
+                    status,
+                    is_stream: client_wants_stream,
+                    stream_failure: None,
+                    total_bytes: upstream_bytes.len() as u64,
+                    ttft_ms,
+                    duration_ms: elapsed,
+                    await_client_end: false,
+                })
+                .await;
         }
         if let Some(headers) = builder.headers_mut() {
-            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(translated.len() as u64));
+            headers.insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from(translated.len() as u64),
+            );
         }
 
         Ok(builder
@@ -1253,9 +1349,9 @@ impl ProxyEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_start(
+    async fn emit_start(
         &self,
-        telemetry: &RequestTelemetry,
+        telemetry: &mut RequestTelemetry,
         user_id: Option<i64>,
         upstream: &UpstreamNode,
         model: Option<&str>,
@@ -1266,23 +1362,26 @@ impl ProxyEngine {
         upstream_protocol: Option<ProtocolFamily>,
         incoming_headers: &HeaderMap,
     ) {
-        if let Some(tx) = &self.tap_tx
-            && let Some(lifetime) = &telemetry.lifetime
-        {
-            let _ = tx.try_send(TapEvent::RequestStart {
-                req_id: telemetry.req_id,
-                lifetime: Arc::downgrade(lifetime),
-                user_id,
-                upstream: upstream.name.clone(),
-                upstream_id: upstream.id.clone(),
-                model: model.map(ToOwned::to_owned),
-                method: method.as_str().to_string(),
-                path: path.to_string(),
-                upstream_path: upstream_path.map(ToOwned::to_owned),
-                ingress_protocol,
-                upstream_protocol,
-                request_headers: sanitize_headers(incoming_headers),
-            });
+        if let Some(tx) = &self.tap_tx {
+            let lifetime = telemetry
+                .lifetime
+                .get_or_insert_with(|| Arc::new(telemetry.started_at));
+            let _ = tx
+                .send(TapEvent::RequestStart {
+                    req_id: telemetry.req_id,
+                    lifetime: Arc::downgrade(lifetime),
+                    user_id,
+                    upstream: upstream.name.clone(),
+                    upstream_id: upstream.id.clone(),
+                    model: model.map(ToOwned::to_owned),
+                    method: method.as_str().to_string(),
+                    path: path.to_string(),
+                    upstream_path: upstream_path.map(ToOwned::to_owned),
+                    ingress_protocol,
+                    upstream_protocol,
+                    request_headers: sanitize_headers(incoming_headers),
+                })
+                .await;
         }
     }
 }
@@ -1290,14 +1389,18 @@ impl ProxyEngine {
 fn compile_client_keys(keys: &[ClientKeyConfig]) -> HashMap<String, CompiledClientKey> {
     keys.iter()
         .map(|key| {
-            (key.key.clone(), CompiledClientKey {
-                enabled: key.enabled,
-                policy: AccessPolicy::new(
-                    key.owner_user_id,
-                    key.restrict_upstreams.then(|| key.allowed_upstreams.clone()),
-                    key.restrict_models.then(|| key.allowed_models.clone()),
-                ),
-            })
+            (
+                key.key.clone(),
+                CompiledClientKey {
+                    enabled: key.enabled,
+                    policy: AccessPolicy::new(
+                        key.owner_user_id,
+                        key.restrict_upstreams
+                            .then(|| key.allowed_upstreams.clone()),
+                        key.restrict_models.then(|| key.allowed_models.clone()),
+                    ),
+                },
+            )
         })
         .collect()
 }
@@ -1317,9 +1420,7 @@ fn resolve_client_policy(
             return Some(pol.policy.clone());
         }
     }
-    if let Some(key) = headers
-        .get(&HEADER_X_API_KEY)
-        .and_then(|v| v.to_str().ok())
+    if let Some(key) = headers.get(&HEADER_X_API_KEY).and_then(|v| v.to_str().ok())
         && let Some(pol) = allowed_keys.get(key.trim())
         && pol.enabled
     {
@@ -1374,7 +1475,10 @@ fn strip_openai_cache_fields_if_present(
         return None;
     }
     if let Some(m) = mapped_model {
-        obj.insert("model".to_string(), serde_json::Value::String(m.to_string()));
+        obj.insert(
+            "model".to_string(),
+            serde_json::Value::String(m.to_string()),
+        );
     }
     serde_json::to_vec(&val).ok().map(Bytes::from)
 }
@@ -1427,42 +1531,30 @@ fn sanitize_headers(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-fn should_use_pure_stream(
-    method: &Method,
-    headers: &HeaderMap,
-    needs_body_inspection: bool,
-    max_inspect_body_bytes: usize,
-) -> bool {
-    if matches!(
-        *method,
-        Method::GET | Method::HEAD | Method::DELETE | Method::OPTIONS
-    ) {
-        return true;
-    }
+fn gemini_model(path: &str) -> Option<&str> {
+    let (_, tail) = path.rsplit_once("/models/")?;
+    let (model, action) = tail.rsplit_once(':')?;
+    (!model.is_empty() && matches!(action, "generateContent" | "streamGenerateContent"))
+        .then_some(model)
+}
 
-    if !needs_body_inspection {
-        return true;
+fn rewrite_gemini_path(uri: &str, mapped: Option<&str>) -> Result<String, GatewayError> {
+    let path = uri.split('?').next().unwrap_or_default();
+    if let (Some(model), Some(mapped)) = (gemini_model(path), mapped) {
+        if mapped.is_empty() || mapped.contains(['?', '#', ':', '/']) {
+            return Err(GatewayError::InvalidRequest(
+                "invalid Gemini model alias".into(),
+            ));
+        }
+        let start = path.rfind("/models/").unwrap() + "/models/".len();
+        return Ok(format!(
+            "{}{}{}",
+            &uri[..start],
+            mapped,
+            &uri[start + model.len()..]
+        ));
     }
-
-    let is_json = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|ct| ct.to_ascii_lowercase().contains("application/json"))
-        .unwrap_or(false);
-    if !is_json {
-        return true;
-    }
-
-    if let Some(len) = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok())
-        && len > max_inspect_body_bytes
-    {
-        return true;
-    }
-
-    false
+    Ok(uri.to_string())
 }
 
 fn preferred_upstream(headers: &HeaderMap) -> Option<&str> {

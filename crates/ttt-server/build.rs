@@ -16,11 +16,17 @@ fn main() {
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut code = String::from("pub fn get_asset(path: &str) -> Option<(&'static [u8], &'static str)> {\n    match path {\n");
+    let mut code = String::from(
+        "pub fn get_asset(path: &str) -> Option<(&'static [u8], &'static str)> {\n    match path {\n",
+    );
     for (rel_path, abs_path) in &entries {
         println!("cargo:rerun-if-changed={}", abs_path.display());
         let mime = guess_mime(rel_path);
-        let abs_str = abs_path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+        let abs_str = abs_path
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         code.push_str(&format!(
             "        \"{rel_path}\" => Some((include_bytes!(\"{abs_str}\"), \"{mime}\")),\n"
         ));

@@ -1,5 +1,5 @@
-use http::header::HeaderName;
 use http::HeaderMap;
+use http::header::HeaderName;
 use memchr::{memchr2, memmem};
 use ttt_core::{ProtocolFamily, RoutingConfig};
 
@@ -108,7 +108,8 @@ impl AffinityExtractor {
         if !raw_body.is_empty() {
             match ingress_proto {
                 Some(ProtocolFamily::OpenAiResponses) | None => {
-                    if let Some(val) = scan_bounded_top_string(raw_body, b"\"previous_response_id\"")
+                    if let Some(val) =
+                        scan_bounded_top_string(raw_body, b"\"previous_response_id\"")
                         && let Some(norm) = normalize_session_value(&val)
                     {
                         return Some(build_context(
@@ -639,7 +640,12 @@ fn extract_prefix_fingerprint(
                 }
             }
             (Some(ProtocolFamily::Gemini) | None, b"contents") if !got_first_user => {
-                extract_gemini_contents_first(&mut scanner, &mut user_buf, &mut got_first_user, max_bytes);
+                extract_gemini_contents_first(
+                    &mut scanner,
+                    &mut user_buf,
+                    &mut got_first_user,
+                    max_bytes,
+                );
             }
             (Some(ProtocolFamily::Gemini) | None, b"contents") => {
                 scanner.skip_value();
@@ -1131,7 +1137,13 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("session_id", "codex-sess-9988".parse().unwrap());
         let c1 = ext
-            .extract(&h, br#"{"model":"gpt-5-codex"}"#, Some(ProtocolFamily::OpenAiResponses), None, Some("gpt-5-codex"))
+            .extract(
+                &h,
+                br#"{"model":"gpt-5-codex"}"#,
+                Some(ProtocolFamily::OpenAiResponses),
+                None,
+                Some("gpt-5-codex"),
+            )
             .unwrap();
         assert_eq!(c1.source, "header:session_id");
         assert_eq!(c1.session_id, "codex-sess-9988");
@@ -1146,7 +1158,9 @@ mod tests {
         ] {
             let mut map = HeaderMap::new();
             map.insert(hdr, "task-abcdef1234".parse().unwrap());
-            let c = ext.extract(&map, b"{}", None, None, Some("claude-sonnet-4")).unwrap();
+            let c = ext
+                .extract(&map, b"{}", None, None, Some("claude-sonnet-4"))
+                .unwrap();
             assert_eq!(c.source, expected);
         }
 
@@ -1159,7 +1173,9 @@ mod tests {
         let mut both = HeaderMap::new();
         both.insert("session_id", "built-in-id-123".parse().unwrap());
         both.insert("x-my-agent-sid", "custom-id-456".parse().unwrap());
-        let chosen = custom_ext.extract(&both, b"{}", None, None, Some("gpt-4o")).unwrap();
+        let chosen = custom_ext
+            .extract(&both, b"{}", None, None, Some("gpt-4o"))
+            .unwrap();
         assert_eq!(chosen.source, "header:x-my-agent-sid");
     }
 
@@ -1170,12 +1186,20 @@ mod tests {
         h.insert("x-request-id", "req-unique-12345".parse().unwrap());
         h.insert("x-opencode-request", "opencode-req-999".parse().unwrap());
         h.insert("x-opencode-request-id", "opencode-req-888".parse().unwrap());
-        h.insert("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".parse().unwrap());
+        h.insert(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                .parse()
+                .unwrap(),
+        );
         h.insert("user-agent", "claude-cli/2.1.0".parse().unwrap());
         h.insert("x-session-id", "null".parse().unwrap());
         h.insert("x-conversation-id", "abc".parse().unwrap()); // too short (< 4)
 
-        assert!(ext.extract(&h, br#"{"model":"gpt-4o"}"#, None, None, Some("gpt-4o")).is_none());
+        assert!(
+            ext.extract(&h, br#"{"model":"gpt-4o"}"#, None, None, Some("gpt-4o"))
+                .is_none()
+        );
     }
 
     #[test]
@@ -1187,10 +1211,22 @@ mod tests {
         let body2 = br#"{"model":"claude-sonnet-4","metadata":{"user_id":"user_abc_account_1_session_uuid-2222"},"messages":[{"role":"user","content":"hi"}]}"#;
 
         let c1 = ext
-            .extract(&h, body1, Some(ProtocolFamily::Anthropic), None, Some("claude-sonnet-4"))
+            .extract(
+                &h,
+                body1,
+                Some(ProtocolFamily::Anthropic),
+                None,
+                Some("claude-sonnet-4"),
+            )
             .unwrap();
         let c2 = ext
-            .extract(&h, body2, Some(ProtocolFamily::Anthropic), None, Some("claude-sonnet-4"))
+            .extract(
+                &h,
+                body2,
+                Some(ProtocolFamily::Anthropic),
+                None,
+                Some("claude-sonnet-4"),
+            )
             .unwrap();
 
         assert_eq!(c1.source, "body:claude_metadata");
@@ -1211,14 +1247,26 @@ mod tests {
         // Tier 0 previous_response_id beats Tier 1 header
         let resp_body = br#"{"model":"gpt-5-codex","previous_response_id":"resp_99887766"}"#;
         let c0 = ext
-            .extract(&h, resp_body, Some(ProtocolFamily::OpenAiResponses), None, Some("gpt-5-codex"))
+            .extract(
+                &h,
+                resp_body,
+                Some(ProtocolFamily::OpenAiResponses),
+                None,
+                Some("gpt-5-codex"),
+            )
             .unwrap();
         assert_eq!(c0.source, "body:previous_response_id");
 
         // Gemini cachedContent beats Tier 1 header
         let gem_body = br#"{"cachedContent":"cachedContents/1234567890"}"#;
         let cg = ext
-            .extract(&h, gem_body, Some(ProtocolFamily::Gemini), None, Some("gemini-2.5-pro"))
+            .extract(
+                &h,
+                gem_body,
+                Some(ProtocolFamily::Gemini),
+                None,
+                Some("gemini-2.5-pro"),
+            )
             .unwrap();
         assert_eq!(cg.source, "body:cached_content");
 
@@ -1226,7 +1274,13 @@ mod tests {
         let empty_h = HeaderMap::new();
         let chat_body = br#"{"model":"gpt-4o","prompt_cache_key":"cache-key-alpha-1","messages":[{"role":"user","content":"hi"}]}"#;
         let c2 = ext
-            .extract(&empty_h, chat_body, Some(ProtocolFamily::OpenAi), None, Some("gpt-4o"))
+            .extract(
+                &empty_h,
+                chat_body,
+                Some(ProtocolFamily::OpenAi),
+                None,
+                Some("gpt-4o"),
+            )
             .unwrap();
         assert_eq!(c2.source, "body:prompt_cache_key");
 
@@ -1245,7 +1299,13 @@ mod tests {
         // OpenRouter body-level `session_id`
         let or_body = br#"{"model":"openai/gpt-4o","session_id":"or-session-9911","messages":[{"role":"user","content":"hi"}]}"#;
         let cor = ext
-            .extract(&empty_h, or_body, Some(ProtocolFamily::OpenAi), None, Some("openai/gpt-4o"))
+            .extract(
+                &empty_h,
+                or_body,
+                Some(ProtocolFamily::OpenAi),
+                None,
+                Some("openai/gpt-4o"),
+            )
             .unwrap();
         assert_eq!(cor.source, "body:session_id");
         assert_eq!(cor.session_id, "or-session-9911");
@@ -1285,13 +1345,31 @@ mod tests {
         .to_string();
 
         let c1 = ext
-            .extract(&h, turn1.as_bytes(), Some(ProtocolFamily::OpenAi), None, Some("claude-sonnet-4"))
+            .extract(
+                &h,
+                turn1.as_bytes(),
+                Some(ProtocolFamily::OpenAi),
+                None,
+                Some("claude-sonnet-4"),
+            )
             .unwrap();
         let c3 = ext
-            .extract(&h, turn3.as_bytes(), Some(ProtocolFamily::OpenAi), None, Some("claude-sonnet-4"))
+            .extract(
+                &h,
+                turn3.as_bytes(),
+                Some(ProtocolFamily::OpenAi),
+                None,
+                Some("claude-sonnet-4"),
+            )
             .unwrap();
         let co = ext
-            .extract(&h, other_session.as_bytes(), Some(ProtocolFamily::OpenAi), None, Some("claude-sonnet-4"))
+            .extract(
+                &h,
+                other_session.as_bytes(),
+                Some(ProtocolFamily::OpenAi),
+                None,
+                Some("claude-sonnet-4"),
+            )
             .unwrap();
 
         assert_eq!(c1.source, "prefix_hash");
@@ -1308,7 +1386,16 @@ mod tests {
 
         // Short message (< 64 bytes) -> None
         let short = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
-        assert!(ext.extract(&h, short, Some(ProtocolFamily::OpenAi), None, Some("gpt-4o")).is_none());
+        assert!(
+            ext.extract(
+                &h,
+                short,
+                Some(ProtocolFamily::OpenAi),
+                None,
+                Some("gpt-4o")
+            )
+            .is_none()
+        );
 
         // 2MB body with prompt_cache_key near end + huge middle padding
         let big_pad = "x".repeat(2 * 1024 * 1024);
@@ -1316,7 +1403,13 @@ mod tests {
             r#"{{"model":"gpt-4o","messages":[{{"role":"user","content":"{big_pad}"}}],"prompt_cache_key":"tail-cache-key-77"}}"#
         );
         let c = ext
-            .extract(&h, big_body.as_bytes(), Some(ProtocolFamily::OpenAi), None, Some("gpt-4o"))
+            .extract(
+                &h,
+                big_body.as_bytes(),
+                Some(ProtocolFamily::OpenAi),
+                None,
+                Some("gpt-4o"),
+            )
             .unwrap();
         assert_eq!(c.source, "body:prompt_cache_key");
 
@@ -1325,7 +1418,13 @@ mod tests {
             r#"{{"model":"gpt-4o","messages":[{{"role":"system","content":"System prompt long enough for affinity fingerprinting."}},{{"role":"user","content":"{big_pad}"}}]}}"#
         );
         let cp = ext
-            .extract(&h, big_prefix_body.as_bytes(), Some(ProtocolFamily::OpenAi), None, Some("gpt-4o"))
+            .extract(
+                &h,
+                big_prefix_body.as_bytes(),
+                Some(ProtocolFamily::OpenAi),
+                None,
+                Some("gpt-4o"),
+            )
             .unwrap();
         assert_eq!(cp.source, "prefix_hash");
     }
@@ -1336,9 +1435,15 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("session_id", "shared-session-123".parse().unwrap());
 
-        let opus = ext.extract(&h, b"{}", None, Some(1), Some("claude-opus-4")).unwrap();
-        let haiku = ext.extract(&h, b"{}", None, Some(1), Some("claude-haiku-4")).unwrap();
-        let tenant2 = ext.extract(&h, b"{}", None, Some(2), Some("claude-opus-4")).unwrap();
+        let opus = ext
+            .extract(&h, b"{}", None, Some(1), Some("claude-opus-4"))
+            .unwrap();
+        let haiku = ext
+            .extract(&h, b"{}", None, Some(1), Some("claude-haiku-4"))
+            .unwrap();
+        let tenant2 = ext
+            .extract(&h, b"{}", None, Some(2), Some("claude-opus-4"))
+            .unwrap();
 
         assert_ne!(opus.hash, haiku.hash);
         assert_ne!(opus.hash, tenant2.hash);

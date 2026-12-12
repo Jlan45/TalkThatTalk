@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures_util::stream;
-use http::{header, Request, Response, StatusCode};
+use http::{Request, Response, StatusCode, header};
 use http_body::Frame;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::Incoming;
@@ -27,7 +27,11 @@ use ttt_proxy::ProxyEngine;
 async fn spawn_gateway(
     cfg: GatewayConfig,
     token_store: Option<Arc<dyn TokenStore>>,
-) -> (SocketAddr, mpsc::Receiver<TapEvent>, tokio::task::JoinHandle<()>) {
+) -> (
+    SocketAddr,
+    mpsc::Receiver<TapEvent>,
+    tokio::task::JoinHandle<()>,
+) {
     let (tap_tx, tap_rx) = mpsc::channel(256);
     let engine = Arc::new(ProxyEngine::new(&cfg, Some(tap_tx), token_store).unwrap());
     let (addr, handle) = serve_gateway(engine).await;
@@ -259,26 +263,37 @@ async fn ttft_starts_after_the_outbound_upload_finishes() {
     let response = client.request(req);
     let verify = tokio::spawn(async move {
         let resp = response.await.unwrap();
-        assert_eq!(resp.into_body().collect().await.unwrap().to_bytes(), "answer");
+        assert_eq!(
+            resp.into_body().collect().await.unwrap().to_bytes(),
+            "answer"
+        );
         loop {
-            if let TapEvent::ResponseEnd { ttft_ms, duration_ms, .. } = tap.recv().await.unwrap() {
+            if let TapEvent::ResponseEnd {
+                ttft_ms,
+                duration_ms,
+                ..
+            } = tap.recv().await.unwrap()
+            {
                 assert!(duration_ms.saturating_sub(ttft_ms.unwrap()) >= 225);
                 break;
             }
         }
     });
-    tokio::time::timeout(Duration::from_secs(5), first_frame_read.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), first_frame_read.notified())
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(250)).await;
     finish_upload.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), verify).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), verify)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
 async fn clash_routes_named_proxy_and_preserves_it_on_failed_update() {
-    let (upstream, _upstream_task) = spawn_mock_upstream(|_| async {
-        Response::new(full_body(r#"{"proxied":true}"#))
-    })
-    .await;
+    let (upstream, _upstream_task) =
+        spawn_mock_upstream(|_| async { Response::new(full_body(r#"{"proxied":true}"#)) }).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let socks_task = tokio::spawn(async move {
@@ -299,7 +314,10 @@ async fn clash_routes_named_proxy_and_preserves_it_on_failed_update() {
             client.read_exact(&mut target).await.unwrap();
             assert_eq!(target, expected);
             let mut upstream = TcpStream::connect(upstream).await.unwrap();
-            client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            client
+                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
             tokio::spawn(async move {
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             });
@@ -329,13 +347,18 @@ async fn clash_routes_named_proxy_and_preserves_it_on_failed_update() {
     engine.reload_proxies(&[proxy]).unwrap();
     let manager = engine.clash_manager();
     assert!(
-        manager.update("named-proxy", None, || {
-            Err(GatewayError::Internal("simulated database failure".into()))
-        })
-        .is_err()
+        manager
+            .update("named-proxy", None, || {
+                Err(GatewayError::Internal("simulated database failure".into()))
+            })
+            .is_err()
     );
     assert_eq!(
-        manager.test_proxy("named-proxy", "http://route-only.test/").await.unwrap().0,
+        manager
+            .test_proxy("named-proxy", "http://route-only.test/")
+            .await
+            .unwrap()
+            .0,
         200
     );
 
@@ -469,7 +492,7 @@ async fn e2e_api_key_rewrite_oauth_sse_tap_and_retry() {
                 max_retries: 1,
                 owner_user_id: None,
                 proxy: None,
-        quota: None,
+                quota: None,
                 session_header_out: None,
                 strip_other_session_headers: false,
                 prompt_cache_mode: Default::default(),
@@ -507,7 +530,7 @@ async fn e2e_api_key_rewrite_oauth_sse_tap_and_retry() {
                 max_retries: 0,
                 owner_user_id: None,
                 proxy: None,
-        quota: None,
+                quota: None,
                 session_header_out: None,
                 strip_other_session_headers: false,
                 prompt_cache_mode: Default::default(),
@@ -532,7 +555,7 @@ async fn e2e_api_key_rewrite_oauth_sse_tap_and_retry() {
                 max_retries: 1,
                 owner_user_id: None,
                 proxy: None,
-        quota: None,
+                quota: None,
                 session_header_out: None,
                 strip_other_session_headers: false,
                 prompt_cache_mode: Default::default(),
@@ -557,7 +580,7 @@ async fn e2e_api_key_rewrite_oauth_sse_tap_and_retry() {
                 max_retries: 1,
                 owner_user_id: None,
                 proxy: None,
-        quota: None,
+                quota: None,
                 session_header_out: None,
                 strip_other_session_headers: false,
                 prompt_cache_mode: Default::default(),
@@ -672,8 +695,12 @@ async fn e2e_api_key_rewrite_oauth_sse_tap_and_retry() {
             match tap_rx.recv().await.unwrap() {
                 TapEvent::ResponseFirstByte { .. } => saw_first_byte = true,
                 TapEvent::ResponseChunk { .. } => saw_chunk = true,
-                TapEvent::ResponseEnd { is_stream: true, .. } => saw_stream_end = true,
-                TapEvent::ResponseEnd { is_stream: false, .. } => saw_json_end = true,
+                TapEvent::ResponseEnd {
+                    is_stream: true, ..
+                } => saw_stream_end = true,
+                TapEvent::ResponseEnd {
+                    is_stream: false, ..
+                } => saw_json_end = true,
                 _ => {}
             }
         }
@@ -687,9 +714,7 @@ async fn e2e_api_key_rewrite_oauth_sse_tap_and_retry() {
             Request::post(format!("http://{gw_addr}/v1/chat/completions"))
                 .header(header::AUTHORIZATION, "Bearer gw-secret")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from_static(
-                    br#"{"model":"retry-model"}"#,
-                )))
+                .body(Full::new(Bytes::from_static(br#"{"model":"retry-model"}"#)))
                 .unwrap(),
         )
         .await
@@ -790,10 +815,8 @@ async fn e2e_oauth_401_singleflight_refresh_rotation_and_persistence() {
     })
     .await;
 
-    let tmp_store_path = std::env::temp_dir().join(format!(
-        "ttt-e2e-oauth-{}.enc",
-        std::process::id()
-    ));
+    let tmp_store_path =
+        std::env::temp_dir().join(format!("ttt-e2e-oauth-{}.enc", std::process::id()));
     let _ = std::fs::remove_file(&tmp_store_path);
     let token_store = Arc::new(EncryptedTokenStore::with_key(&tmp_store_path, [42u8; 32]));
 
@@ -837,7 +860,7 @@ async fn e2e_oauth_401_singleflight_refresh_rotation_and_persistence() {
                 max_retries: 0,
                 owner_user_id: None,
                 proxy: None,
-        quota: None,
+                quota: None,
                 session_header_out: None,
                 strip_other_session_headers: false,
                 prompt_cache_mode: Default::default(),
@@ -875,7 +898,7 @@ async fn e2e_oauth_401_singleflight_refresh_rotation_and_persistence() {
                 max_retries: 0,
                 owner_user_id: None,
                 proxy: None,
-        quota: None,
+                quota: None,
                 session_header_out: None,
                 strip_other_session_headers: false,
                 prompt_cache_mode: Default::default(),
@@ -883,11 +906,8 @@ async fn e2e_oauth_401_singleflight_refresh_rotation_and_persistence() {
         ],
     };
 
-    let (gw_addr, _tap_rx, _gw_handle) = spawn_gateway(
-        cfg,
-        Some(Arc::clone(&token_store) as Arc<dyn TokenStore>),
-    )
-    .await;
+    let (gw_addr, _tap_rx, _gw_handle) =
+        spawn_gateway(cfg, Some(Arc::clone(&token_store) as Arc<dyn TokenStore>)).await;
 
     // Fire 10 concurrent requests to Claude Code upstream with an expired token.
     // All 10 hit 401 -> Singleflight triggers exactly 1 JSON refresh -> all 10 transparently succeed!
@@ -1148,7 +1168,10 @@ async fn antigravity_discovers_project_and_preserves_it_on_refresh() {
         .install_login(record)
         .await
         .unwrap();
-    assert_eq!(store.get("antigravity").unwrap().unwrap().access_token, "new-access");
+    assert_eq!(
+        store.get("antigravity").unwrap().unwrap().access_token,
+        "new-access"
+    );
     engine.router().reload(&cfg.upstreams).unwrap();
     generate().await;
     assert_eq!(discovery_calls.load(Ordering::SeqCst), 3);
@@ -1363,7 +1386,7 @@ async fn e2e_cross_protocol_translation_streaming_and_non_streaming() {
                 max_retries: 0,
                 owner_user_id: None,
                 proxy: None,
-        quota: None,
+                quota: None,
                 session_header_out: None,
                 strip_other_session_headers: false,
                 prompt_cache_mode: Default::default(),
@@ -1388,7 +1411,7 @@ async fn e2e_cross_protocol_translation_streaming_and_non_streaming() {
                 max_retries: 0,
                 owner_user_id: None,
                 proxy: None,
-        quota: None,
+                quota: None,
                 session_header_out: None,
                 strip_other_session_headers: false,
                 prompt_cache_mode: Default::default(),
@@ -1413,7 +1436,7 @@ async fn e2e_cross_protocol_translation_streaming_and_non_streaming() {
                 max_retries: 0,
                 owner_user_id: None,
                 proxy: None,
-        quota: None,
+                quota: None,
                 session_header_out: None,
                 strip_other_session_headers: false,
                 prompt_cache_mode: Default::default(),
@@ -1454,7 +1477,12 @@ async fn e2e_cross_protocol_translation_streaming_and_non_streaming() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let sse = String::from_utf8(
-        resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     assert!(sse.contains("hello from claude"));
@@ -1463,7 +1491,13 @@ async fn e2e_cross_protocol_translation_streaming_and_non_streaming() {
     let stream_statuses = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         let mut statuses = Vec::new();
         while statuses.len() < 2 {
-            if let TapEvent::ResponseEnd { is_stream, ttft_ms, duration_ms, .. } = tap_rx.recv().await.unwrap() {
+            if let TapEvent::ResponseEnd {
+                is_stream,
+                ttft_ms,
+                duration_ms,
+                ..
+            } = tap_rx.recv().await.unwrap()
+            {
                 if !is_stream {
                     assert!(duration_ms.saturating_sub(ttft_ms.unwrap()) >= 70);
                 }
@@ -1524,7 +1558,12 @@ async fn e2e_cross_protocol_translation_streaming_and_non_streaming() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let sse = String::from_utf8(
-        resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     assert!(sse.contains("hello from gemini"));
@@ -1544,7 +1583,12 @@ async fn e2e_cross_protocol_translation_streaming_and_non_streaming() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let sse = String::from_utf8(
-        resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     assert!(sse.contains("event: message_start"));
@@ -1564,12 +1608,17 @@ async fn e2e_cross_protocol_translation_streaming_and_non_streaming() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let native_req_id = resp.headers()["x-ttt-request-id"].to_str().unwrap().to_owned();
+    let native_req_id = resp.headers()["x-ttt-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(body.as_ref(), b"[{},{}]");
     let is_stream = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
-            if let TapEvent::ResponseEnd { req_id, is_stream, .. } = tap_rx.recv().await.unwrap()
+            if let TapEvent::ResponseEnd {
+                req_id, is_stream, ..
+            } = tap_rx.recv().await.unwrap()
                 && req_id.to_string() == native_req_id
             {
                 return is_stream;
@@ -1664,7 +1713,7 @@ async fn e2e_client_key_provider_and_model_restrictions() {
                 max_retries: 0,
                 owner_user_id: None,
                 proxy: None,
-        quota: None,
+                quota: None,
                 session_header_out: None,
                 strip_other_session_headers: false,
                 prompt_cache_mode: Default::default(),
@@ -1689,7 +1738,7 @@ async fn e2e_client_key_provider_and_model_restrictions() {
                 max_retries: 0,
                 owner_user_id: None,
                 proxy: None,
-        quota: None,
+                quota: None,
                 session_header_out: None,
                 strip_other_session_headers: false,
                 prompt_cache_mode: Default::default(),
@@ -2008,7 +2057,12 @@ async fn e2e_multi_protocol_endpoints_zero_copy_routing() {
         "2023-06-01"
     );
     assert_eq!(
-        resp.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
         raw_ant
     );
 
@@ -2037,7 +2091,12 @@ async fn e2e_multi_protocol_endpoints_zero_copy_routing() {
         ""
     );
     assert_eq!(
-        resp.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
         raw_oai
     );
 
@@ -2249,10 +2308,10 @@ async fn e2e_claude_code_preserves_native_request_and_routes_token_count() {
             max_retries: 0,
             owner_user_id: None,
             proxy: None,
-        quota: None,
-                session_header_out: None,
-                strip_other_session_headers: false,
-                prompt_cache_mode: Default::default(),
+            quota: None,
+            session_header_out: None,
+            strip_other_session_headers: false,
+            prompt_cache_mode: Default::default(),
         }],
     };
 
@@ -2280,9 +2339,12 @@ async fn e2e_claude_code_preserves_native_request_and_routes_token_count() {
     assert_eq!(resp.headers()["x-seen-xapp"], "");
     let oai_resp: serde_json::Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let sent_body: serde_json::Value =
-        serde_json::from_str(oai_resp["choices"][0]["message"]["content"].as_str().unwrap())
-            .unwrap();
+    let sent_body: serde_json::Value = serde_json::from_str(
+        oai_resp["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(sent_body["system"], "be brief");
 
     // The native request keeps its headers and block-form body.
@@ -2386,7 +2448,8 @@ async fn claude_code_completes_parallel_tools_over_chat_and_responses() {
             "id": "up_agent", "name": "agent", "base_url": format!("http://{upstream}"),
             "protocol": if responses { "openai_responses" } else { "openai" },
             "auth": {"type":"api_key", "keys":["mock-key"]},
-        }]})).unwrap();
+        }]}))
+        .unwrap();
         let (gateway, _, _gateway_task) = spawn_gateway(cfg, None).await;
         let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
         let send = |body: Value| {
@@ -2497,18 +2560,16 @@ async fn e2e_multi_agent_session_and_prefix_affinity_and_failover() {
 
     let cfg = GatewayConfig {
         server: ServerConfig {
-            client_keys: vec![
-                ClientKeyConfig {
-                    key: "sk-user-2".into(),
-                    name: "u2".into(),
-                    enabled: true,
-                    restrict_upstreams: false,
-                    allowed_upstreams: vec![],
-                    restrict_models: false,
-                    allowed_models: vec![],
-                    owner_user_id: Some(2),
-                },
-            ],
+            client_keys: vec![ClientKeyConfig {
+                key: "sk-user-2".into(),
+                name: "u2".into(),
+                enabled: true,
+                restrict_upstreams: false,
+                allowed_upstreams: vec![],
+                restrict_models: false,
+                allowed_models: vec![],
+                owner_user_id: Some(2),
+            }],
             ..Default::default()
         },
         pool: PoolConfig::default(),
@@ -2697,11 +2758,27 @@ async fn e2e_multi_agent_session_and_prefix_affinity_and_failover() {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
-            resp.headers().get("x-ttt-affinity-source").unwrap().to_str().unwrap(),
+            resp.headers()
+                .get("x-ttt-affinity-source")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "header:session_id"
         );
-        let up = resp.headers().get("x-ttt-upstream").unwrap().to_str().unwrap().to_string();
-        let auth = resp.headers().get("x-seen-auth").unwrap().to_str().unwrap().to_string();
+        let up = resp
+            .headers()
+            .get("x-ttt-upstream")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let auth = resp
+            .headers()
+            .get("x-seen-auth")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
         if let Some(prev) = &first_up {
             assert_eq!(&up, prev);
             assert_eq!(&auth, first_auth.as_ref().unwrap());
@@ -2728,10 +2805,20 @@ async fn e2e_multi_agent_session_and_prefix_affinity_and_failover() {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
-            resp.headers().get("x-ttt-affinity-source").unwrap().to_str().unwrap(),
+            resp.headers()
+                .get("x-ttt-affinity-source")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "body:claude_metadata"
         );
-        let up = resp.headers().get("x-ttt-upstream").unwrap().to_str().unwrap().to_string();
+        let up = resp
+            .headers()
+            .get("x-ttt-upstream")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
         if let Some(prev) = &cc_up {
             assert_eq!(&up, prev);
         } else {
@@ -2754,10 +2841,20 @@ async fn e2e_multi_agent_session_and_prefix_affinity_and_failover() {
         .unwrap();
     assert_eq!(r1.status(), StatusCode::OK);
     assert_eq!(
-        r1.headers().get("x-ttt-affinity-source").unwrap().to_str().unwrap(),
+        r1.headers()
+            .get("x-ttt-affinity-source")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "prefix_hash"
     );
-    let r1_up = r1.headers().get("x-ttt-upstream").unwrap().to_str().unwrap().to_string();
+    let r1_up = r1
+        .headers()
+        .get("x-ttt-upstream")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
 
     let r2 = client
         .request(
@@ -2771,10 +2868,21 @@ async fn e2e_multi_agent_session_and_prefix_affinity_and_failover() {
         .unwrap();
     assert_eq!(r2.status(), StatusCode::OK);
     assert_eq!(
-        r2.headers().get("x-ttt-affinity-source").unwrap().to_str().unwrap(),
+        r2.headers()
+            .get("x-ttt-affinity-source")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "prefix_hash"
     );
-    assert_eq!(r2.headers().get("x-ttt-upstream").unwrap().to_str().unwrap(), r1_up);
+    assert_eq!(
+        r2.headers()
+            .get("x-ttt-upstream")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        r1_up
+    );
 
     // 4. 429 Failover pins next turn to backup-up via Soft-Sticky cache even after 1s cooldown expires.
     let f1 = client
@@ -2792,7 +2900,11 @@ async fn e2e_multi_agent_session_and_prefix_affinity_and_failover() {
         .unwrap();
     assert_eq!(f1.status(), StatusCode::OK);
     assert_eq!(
-        f1.headers().get("x-ttt-upstream").unwrap().to_str().unwrap(),
+        f1.headers()
+            .get("x-ttt-upstream")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "backup-up"
     );
 
@@ -2812,7 +2924,11 @@ async fn e2e_multi_agent_session_and_prefix_affinity_and_failover() {
         .unwrap();
     assert_eq!(f2.status(), StatusCode::OK);
     assert_eq!(
-        f2.headers().get("x-ttt-upstream").unwrap().to_str().unwrap(),
+        f2.headers()
+            .get("x-ttt-upstream")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "backup-up"
     );
 
@@ -2831,7 +2947,11 @@ async fn e2e_multi_agent_session_and_prefix_affinity_and_failover() {
         .unwrap();
     assert_eq!(fb.status(), StatusCode::OK);
     assert_eq!(
-        fb.headers().get("x-ttt-upstream").unwrap().to_str().unwrap(),
+        fb.headers()
+            .get("x-ttt-upstream")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "global-wild"
     );
 }
@@ -2997,7 +3117,15 @@ async fn e2e_outbound_provider_session_header_translation() {
         .await
         .unwrap();
     assert_eq!(resp1.status(), StatusCode::OK);
-    assert_eq!(resp1.headers().get("x-seen-ttt-sid").unwrap().to_str().unwrap(), "0");
+    assert_eq!(
+        resp1
+            .headers()
+            .get("x-seen-ttt-sid")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "0"
+    );
 
     // 2. Custom `session_header_out` + `strip_other_session_headers`:
     //    maps `x-cline-task-id` -> `x-upstream-sticky` and strips `x-cline-task-id`.
@@ -3015,10 +3143,23 @@ async fn e2e_outbound_provider_session_header_translation() {
         .unwrap();
     assert_eq!(resp2.status(), StatusCode::OK);
     assert_eq!(
-        resp2.headers().get("x-seen-sticky").unwrap().to_str().unwrap(),
+        resp2
+            .headers()
+            .get("x-seen-sticky")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "cline-task-4242"
     );
-    assert_eq!(resp2.headers().get("x-seen-cline").unwrap().to_str().unwrap(), "0");
+    assert_eq!(
+        resp2
+            .headers()
+            .get("x-seen-cline")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "0"
+    );
 
     // 3. Headless multi-turn prefix fingerprint maps to stable `ttt-pfx-...` outbound header.
     let t1 = br#"{"model":"mapped-model","messages":[{"role":"system","content":"You are a careful Rust engineer reviewing code for safety."},{"role":"user","content":"Review this lock-free queue implementation for ABA bugs."}]}"#;
@@ -3041,8 +3182,20 @@ async fn e2e_outbound_provider_session_header_translation() {
         )
         .await
         .unwrap();
-    let pfx_sid1 = r_pfx1.headers().get("x-seen-sticky").unwrap().to_str().unwrap().to_string();
-    let pfx_sid2 = r_pfx2.headers().get("x-seen-sticky").unwrap().to_str().unwrap().to_string();
+    let pfx_sid1 = r_pfx1
+        .headers()
+        .get("x-seen-sticky")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let pfx_sid2 = r_pfx2
+        .headers()
+        .get("x-seen-sticky")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
     assert!(pfx_sid1.starts_with("ttt-pfx-"));
     assert_eq!(pfx_sid1, pfx_sid2);
 
@@ -3061,11 +3214,21 @@ async fn e2e_outbound_provider_session_header_translation() {
         .unwrap();
     assert_eq!(resp4.status(), StatusCode::OK);
     assert_eq!(
-        resp4.headers().get("x-seen-session-id").unwrap().to_str().unwrap(),
+        resp4
+            .headers()
+            .get("x-seen-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "session_cc-abc123"
     );
     assert_eq!(
-        resp4.headers().get("x-seen-cache-key").unwrap().to_str().unwrap(),
+        resp4
+            .headers()
+            .get("x-seen-cache-key")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "session_cc-abc123"
     );
 }
@@ -3237,9 +3400,18 @@ async fn e2e_provider_builtin_cache_profiles() {
                 base_url: format!("http://{opencode_addr}"),
                 protocol: ProtocolFamily::OpenAi,
                 protocol_endpoints: HashMap::from([
-                    (ProtocolFamily::OpenAi, format!("http://{opencode_addr}/v1/chat/completions")),
-                    (ProtocolFamily::OpenAiResponses, format!("http://{opencode_addr}/v1/responses")),
-                    (ProtocolFamily::Anthropic, format!("http://{opencode_addr}/v1/messages")),
+                    (
+                        ProtocolFamily::OpenAi,
+                        format!("http://{opencode_addr}/v1/chat/completions"),
+                    ),
+                    (
+                        ProtocolFamily::OpenAiResponses,
+                        format!("http://{opencode_addr}/v1/responses"),
+                    ),
+                    (
+                        ProtocolFamily::Anthropic,
+                        format!("http://{opencode_addr}/v1/messages"),
+                    ),
                 ]),
                 auth: UpstreamAuthConfig::ApiKey {
                     keys: vec!["sk-oc".into()],
@@ -3281,7 +3453,11 @@ async fn e2e_provider_builtin_cache_profiles() {
         .unwrap();
     assert_eq!(r1.status(), StatusCode::OK);
     assert_eq!(
-        r1.headers().get("x-seen-grok-conv").unwrap().to_str().unwrap(),
+        r1.headers()
+            .get("x-seen-grok-conv")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "grok-thread-101"
     );
 
@@ -3318,12 +3494,33 @@ async fn e2e_provider_builtin_cache_profiles() {
         .unwrap();
     assert_eq!(r3.status(), StatusCode::OK);
     assert_eq!(
-        r3.headers().get("x-ttt-affinity-source").unwrap().to_str().unwrap(),
+        r3.headers()
+            .get("x-ttt-affinity-source")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "body:prompt_cache_key"
     );
-    assert_eq!(r3.headers().get("x-seen-cache-key").unwrap().to_str().unwrap(), "0");
-    assert_eq!(r3.headers().get("x-seen-cache-ret").unwrap().to_str().unwrap(), "0");
-    assert_eq!(r3.headers().get("x-seen-model").unwrap().to_str().unwrap(), "deepseek-chat");
+    assert_eq!(
+        r3.headers()
+            .get("x-seen-cache-key")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "0"
+    );
+    assert_eq!(
+        r3.headers()
+            .get("x-seen-cache-ret")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "0"
+    );
+    assert_eq!(
+        r3.headers().get("x-seen-model").unwrap().to_str().unwrap(),
+        "deepseek-chat"
+    );
 
     // 4. OpenCode Go: Claude Code `/v1/messages` -> `x-opencode-session: session_...`
     let r4 = client
@@ -3383,4 +3580,88 @@ async fn e2e_provider_builtin_cache_profiles() {
         r6.headers().get("x-seen-oc-sid").unwrap().to_str().unwrap(),
         "ses_client_owned_999"
     );
+}
+
+#[tokio::test]
+async fn native_google_routes_path_alias_and_checks_body_limits() {
+    let (upstream, _task) = spawn_mock_upstream(|req| async move {
+        assert!(matches!(
+            req.uri().path(),
+            "/v1beta/models/real:generateContent" | "/v1beta/models/real:streamGenerateContent"
+        ));
+        assert_eq!(req.uri().query(), Some("trace=yes"));
+        Response::new(full_body("ok"))
+    })
+    .await;
+    let cfg=serde_json::from_value(serde_json::json!({
+        "server":{"max_inspect_body_bytes":16},
+        "upstreams":[{"name":"google","protocol":"gemini","models":["alias"],"model_mapping":{"alias":"real"},
+        "base_url":format!("http://{upstream}"),"auth":{"type":"api_key","keys":["mock"]}}]
+    })).unwrap();
+    let (gateway, _tap, _task) = spawn_gateway(cfg, None).await;
+    let client: Client<_, BoxedBody> = Client::builder(TokioExecutor::new()).build_http();
+    for action in ["generateContent", "streamGenerateContent"] {
+        let url = format!("http://{gateway}/v1beta/models/alias:{action}?trace=yes");
+        let large = Bytes::from_static(br#"{"contents":[{"text":"too big"}]}"#);
+        for (body, status) in [
+            (full_body("{}"), 200),
+            (full_body(large.clone()), 413),
+            (
+                StreamBody::new(stream::iter([Ok(Frame::data(large))])).boxed(),
+                413,
+            ),
+        ] {
+            let response = client
+                .request(
+                    Request::post(&url)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
+    }
+}
+
+#[tokio::test]
+async fn header_timeout_is_metered_once_under_backpressure() {
+    use std::time::Duration;
+    let (upstream, _task) = spawn_mock_upstream(|_| async {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        Response::new(full_body("late"))
+    })
+    .await;
+    let cfg=serde_json::from_value(serde_json::json!({
+        "pool":{"response_header_timeout_secs":1},
+        "upstreams":[{"name":"slow","models":["mock"],"base_url":format!("http://{upstream}"),"auth":{"type":"api_key","keys":["mock"]}}]
+    })).unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    let (gateway, _gateway_task) =
+        serve_gateway(Arc::new(ProxyEngine::new(&cfg, Some(tx), None).unwrap())).await;
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+    let req = Request::post(format!("http://{gateway}/v1/chat/completions"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(br#"{"model":"mock"}"#)))
+        .unwrap();
+    let request = tokio::spawn(async move { client.request(req).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut started = None;
+        while let Some(event) = rx.recv().await {
+            match event {
+                TapEvent::RequestStart { req_id, .. } => started = Some(req_id),
+                TapEvent::ResponseEnd { req_id, status, .. } => {
+                    assert_eq!(Some(req_id), started);
+                    assert_eq!(status, 504);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(request.await.unwrap().status(), 504);
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .unwrap();
 }
